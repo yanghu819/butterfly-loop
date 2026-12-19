@@ -66,6 +66,13 @@ class ModelConfig:
                 "bc8_depth_bias_scale": getattr(config, "bc8_depth_bias_scale", 0.0),
                 "bc9_step_phase": getattr(config, "bc9_step_phase", False),
                 "bc9_wrap_carry": getattr(config, "bc9_wrap_carry", False),
+                "clean_butterfly_slots": getattr(config, "clean_butterfly_slots", 4),
+                "clean_butterfly_unified_read": getattr(config, "clean_butterfly_unified_read", False),
+                "clean_butterfly_dynamic_y": getattr(config, "clean_butterfly_dynamic_y", False),
+                "clean_butterfly_geo_gate": getattr(config, "clean_butterfly_geo_gate", False),
+                "clean_butterfly_shared_bank_gate": getattr(config, "clean_butterfly_shared_bank_gate", False),
+                "clean_butterfly_theta_scale": getattr(config, "clean_butterfly_theta_scale", 1.0),
+                "clean_butterfly_init_theta": getattr(config, "clean_butterfly_init_theta", None),
             }
             num_layers = cache_layers(loop)
         return cls(

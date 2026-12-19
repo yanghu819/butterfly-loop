@@ -1,4 +1,4 @@
-"""`loopres.model.LoopResModel`: Official Block AttnRes, Self-Live (`share_last`, 1x KV), and ButterflyRes (`BC-5.0`, `BC-7.0`, `BC-8.2`, `BC-9.0`) with fused P0/P1 Mini-SGLang inference."""
+"""`loopres.model.LoopResModel`: Official Block AttnRes, Self-Live (`share_last`, 1x KV), and ButterflyRes (`BC-5.0`, `BC-7.0`, `BC-8.2`, `BC-9.0`, `BC-10`) with fused P0/P1 & 1-kernel Triton Mini-SGLang inference."""
 
 from __future__ import annotations
 
@@ -26,6 +26,18 @@ from loopres.butterfly_cavity_80 import (
     bc80_read_coda,
     bc80_read_sublayer,
 )
+from loopres.clean_butterfly_res import (
+    bc10_step_phase,
+    clean_butterfly_build_bank,
+    clean_butterfly_cavity_step,
+    clean_butterfly_cavity_step_prefolded,
+    clean_butterfly_read_infer,
+    fold_static_cavity_ctrl,
+)
+from loopres.clean_butterfly_triton_infer import (
+    HAS_TRITON as _BC10_HAS_TRITON,
+    clean_butterfly_cavity_infer_bank,
+)
 from minisgl.layers import BaseOP, OPList, RMSNormFused
 
 from .common import LoopModel, Vectors, layers, mix, run
@@ -52,6 +64,49 @@ class StepVectors(BaseOP):
 
     def __getitem__(self, step: int) -> Vectors:
         return getattr(self, str(step))
+
+
+class CleanButterflyOP(BaseOP):
+    """BC-10 CleanButterflyRes container matching HF CleanButterflyRes state_dict keys 1:1."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        n_blocks: int,
+        slots: int = 4,
+        unified_read: bool = False,
+        dynamic_y: bool = False,
+        geo_gate: bool = False,
+        shared_bank_gate: bool = False,
+        theta_scale: float = 1.0,
+        init_theta: float = 0.0,
+    ):
+        self._hidden = int(hidden_size)
+        self._n_blocks = int(n_blocks)
+        self._slots = int(slots)
+        self._n_theta = 4 if self._slots == 4 else 1
+        self._unified_read = bool(unified_read)
+        self._dynamic_y = bool(dynamic_y)
+        self._geo_gate = bool(geo_gate)
+        self._shared_bank_gate = bool(shared_bank_gate)
+        if self._shared_bank_gate and not self._dynamic_y:
+            raise ValueError("clean_butterfly_shared_bank_gate=True requires clean_butterfly_dynamic_y=True")
+        self._theta_scale = float(theta_scale)
+        self._init_theta = float(init_theta)
+        self._ctrl_dim = self._n_theta + (2 if self._unified_read else 3) * self._slots
+        self._read_dim = self._slots + 3
+        self.b_base = torch.empty(self._ctrl_dim)
+        self.b_blk = torch.empty(self._n_blocks, self._ctrl_dim)
+        self.b_step = torch.empty(2, self._ctrl_dim)
+        self.p_coda = torch.empty(self._read_dim)
+        if self._unified_read:
+            self.p_wrap = torch.empty(2, self._read_dim)
+        if self._dynamic_y:
+            self.W_y = torch.empty(self._hidden, self._ctrl_dim)
+        if self._geo_gate:
+            self.W_geo = torch.empty(self._slots, self._ctrl_dim)
+        if self._shared_bank_gate:
+            self.A_slot = torch.empty(self._slots + 1, self._ctrl_dim)
 
 
 class BC50BlockOP(BaseOP):
@@ -120,7 +175,38 @@ class Model(LoopModel):
         stack = layers(config, self._first, self._last, max(self._steps, self._active_steps))
         hidden = config.hidden_size
 
-        if self._residual_mode == "butterfly_cavity_bc80":
+        if self._residual_mode == "clean_butterfly_res":
+            core_len = self._last - self._first
+            self._bc10_macro_blocks = int(loop.get("macro_blocks", 7))
+            assert core_len % self._bc10_macro_blocks == 0, f"macro_blocks={self._bc10_macro_blocks} must divide core_len={core_len}"
+            self._bc10_bsize = core_len // self._bc10_macro_blocks
+            self._bc10_slots = int(loop.get("clean_butterfly_slots", 4))
+            self._bc10_unified_read = bool(loop.get("clean_butterfly_unified_read", False))
+            self._bc10_dynamic_y = bool(loop.get("clean_butterfly_dynamic_y", False))
+            self._bc10_geo_gate = bool(loop.get("clean_butterfly_geo_gate", False))
+            self._bc10_shared_bank_gate = bool(loop.get("clean_butterfly_shared_bank_gate", False))
+            self._bc10_theta_scale = float(loop.get("clean_butterfly_theta_scale", 1.0))
+            _bc10_init_theta = loop.get("clean_butterfly_init_theta", None)
+            if _bc10_init_theta is None:
+                _bc10_init_theta = math.pi / (2.0 * float(self._bc10_macro_blocks) * float(max(int(self._steps), 1)))
+            self._bc10_init_theta = float(_bc10_init_theta)
+            self._rms_norm_eps = float(config.rms_norm_eps)
+            for layer in stack[self._first : self._last]:
+                layer.bc10_attn_p = torch.empty(3, self._bc10_slots + 3)
+                layer.bc10_mlp_p = torch.empty(3, self._bc10_slots + 3)
+            super().__init__(config, stack)
+            self.model.bc10_cavity = CleanButterflyOP(
+                hidden_size=hidden,
+                n_blocks=self._bc10_macro_blocks,
+                slots=self._bc10_slots,
+                unified_read=self._bc10_unified_read,
+                dynamic_y=self._bc10_dynamic_y,
+                geo_gate=self._bc10_geo_gate,
+                shared_bank_gate=self._bc10_shared_bank_gate,
+                theta_scale=self._bc10_theta_scale,
+                init_theta=self._bc10_init_theta,
+            )
+        elif self._residual_mode == "butterfly_cavity_bc80":
             core_len = self._last - self._first
             self._bc4_groups = int(loop.get("bc4_groups", 1))
             self._bc7_bh_init = float(loop.get("bc7_bh_init", 4.0))
@@ -269,6 +355,67 @@ class Model(LoopModel):
         )
 
     def after_load(self) -> None:
+        if self._residual_mode == "clean_butterfly_res":
+            core_layers = self.model.layers.op_list[self._first : self._last]
+            cav = self.model.bc10_cavity
+            n_steps = self._active_steps
+            n_blocks = self._bc10_macro_blocks
+            self._bc10_folded_steps = n_steps
+            self._bc10_coda_p = cav.p_coda.float().contiguous()
+            b_base_f32 = cav.b_base.float()
+            b_blk_f32 = cav.b_blk.float()
+            b_step_f32 = cav.b_step.float()
+
+            self._bc10_layer_reads_by_step = []
+            self._bc10_wrap_p_by_step = []
+            self._bc10_c_static_by_step = []
+            self._bc10_folded_ctrl_by_step = []
+            for s in range(n_steps):
+                psi1, psi2 = bc10_step_phase(s, n_steps)
+                step_reads = []
+                for layer in core_layers:
+                    ap = layer.bc10_attn_p.float()
+                    mp = layer.bc10_mlp_p.float()
+                    step_reads.append((
+                        (ap[0] + psi1 * ap[1] + psi2 * ap[2]).contiguous(),
+                        (mp[0] + psi1 * mp[1] + psi2 * mp[2]).contiguous(),
+                    ))
+                self._bc10_layer_reads_by_step.append(step_reads)
+                if self._bc10_unified_read:
+                    wp = cav.p_wrap.float()
+                    self._bc10_wrap_p_by_step.append((wp[0] + psi1 * wp[1]).contiguous())
+                s_d0 = psi1 * b_step_f32[0]
+                s_d1 = psi2 * b_step_f32[1]
+                step_c = []
+                step_folded = []
+                _dyn_step = (
+                    bool(self._bc10_dynamic_y)
+                    or bool(getattr(self, "_bc10_geo_gate", False))
+                    or bool(getattr(self, "_bc10_shared_bank_gate", False))
+                )
+                _th_scale = float(getattr(self, "_bc10_theta_scale", 1.0))
+                _th_init = float(getattr(self, "_bc10_init_theta", 0.0))
+                for blk in range(n_blocks):
+                    c_sk = (b_base_f32 + b_blk_f32[blk] + s_d0 + s_d1).contiguous()
+                    step_c.append(c_sk)
+                    if not _dyn_step:
+                        step_folded.append(
+                            fold_static_cavity_ctrl(
+                                c_sk, self._bc10_slots, self._bc10_unified_read,
+                                theta_scale=_th_scale, init_theta=_th_init,
+                            )
+                        )
+                self._bc10_c_static_by_step.append(step_c)
+                if not _dyn_step:
+                    self._bc10_folded_ctrl_by_step.append(step_folded)
+            if self._bc10_dynamic_y:
+                self._bc10_W_y = cav.W_y.float().contiguous()
+                self._bc10_W_y_T = self._bc10_W_y.t().contiguous()
+            if getattr(self, "_bc10_geo_gate", False):
+                self._bc10_W_geo = cav.W_geo.float().contiguous()
+            if getattr(self, "_bc10_shared_bank_gate", False):
+                self._bc10_A_slot = cav.A_slot.float().contiguous()
+            return
         if self._residual_mode == "butterfly_cavity_bc80":
             core_layers = self.model.layers.op_list[self._first : self._last]
             k_slots_f32 = self.model.bc8_k_slots.float().contiguous()
@@ -435,6 +582,209 @@ class Model(LoopModel):
             [*window, *(self.model.block_keys[self._active_steps - 1][block] for block in range(self._blocks))],
         )
 
+
+    def _hidden_bc10(self, prelude: torch.Tensor, layers_op: list, do_2stage_prefill: bool) -> torch.Tensor:
+        if getattr(self, "_bc10_folded_steps", None) != self._active_steps:
+            self.after_load()
+        T, H = prelude.shape
+        n_blocks = self._bc10_macro_blocks
+        bsize = self._bc10_bsize
+        slots = self._bc10_slots
+        unified = self._bc10_unified_read
+        dyn_y = self._bc10_dynamic_y
+        geo_gate = bool(getattr(self, "_bc10_geo_gate", False))
+        shared_bank = bool(getattr(self, "_bc10_shared_bank_gate", False))
+        theta_scale = float(getattr(self, "_bc10_theta_scale", 1.0))
+        init_theta = float(getattr(self, "_bc10_init_theta", 0.0))
+        eps = self._rms_norm_eps
+        reads_by_step = self._bc10_layer_reads_by_step
+        coda_p = self._bc10_coda_p
+        wrap_p_by_step = self._bc10_wrap_p_by_step
+        c_static_by_step = self._bc10_c_static_by_step
+        folded_ctrl_by_step = self._bc10_folded_ctrl_by_step
+        W_y = getattr(self, "_bc10_W_y", None) if dyn_y else None
+        W_y_T = getattr(self, "_bc10_W_y_T", None) if dyn_y else None
+        W_geo = getattr(self, "_bc10_W_geo", None) if geo_gate else None
+        A_slot = getattr(self, "_bc10_A_slot", None) if shared_bank else None
+        h0 = prelude
+        use_fused_triton = (
+            _BC10_HAS_TRITON
+            and prelude.is_cuda
+            and slots == 4
+            and prelude.dtype != torch.float64
+        )
+
+        def _attn_read(layer, step, offset, h, S_hat):
+            p_attn = reads_by_step[step][offset][0]
+            return clean_butterfly_read_infer(
+                h, S_hat, p_attn, layer.input_layernorm.weight, eps=layer.input_layernorm.eps, is_coda=False
+            )
+
+        def _mlp_step(layer, step, offset, h, S_hat):
+            p_mlp = reads_by_step[step][offset][1]
+            x_mlp = clean_butterfly_read_infer(
+                h, S_hat, p_mlp, layer.post_attention_layernorm.weight, eps=layer.post_attention_layernorm.eps, is_coda=False
+            )
+            return h + layer.mlp.forward(x_mlp)
+
+        def _cav_step(M_in, h_out, u_in, S_in, step, blk, is_last):
+            is_wrap = (blk == n_blocks - 1) and (not is_last)
+            use_coda = (blk == n_blocks - 1) and is_last
+            base_next = h0 if (is_wrap and not unified) else h_out
+            if dyn_y or geo_gate or shared_bank:
+                M_out, u_mid = clean_butterfly_cavity_step(
+                    M_in, h_out, u_in, base_next, c_static_by_step[step][blk],
+                    unified_read=unified, W_y=W_y, wy_grad_scale=1.0,
+                    W_geo=W_geo, m_hat=S_in[:, 1:] if (geo_gate or shared_bank) else None,
+                    A_slot=A_slot,
+                    theta_scale=theta_scale, init_theta=init_theta,
+                )
+            else:
+                M_out, u_mid = clean_butterfly_cavity_step_prefolded(
+                    M_in, h_out, u_in, base_next, folded_ctrl_by_step[step][blk], unified_read=unified,
+                )
+            S_out = clean_butterfly_build_bank(h0, M_out)
+            if unified and is_wrap:
+                u_out = clean_butterfly_read_infer(h0, S_out, wrap_p_by_step[step], h0, eps=eps, is_coda=True)
+            elif use_coda:
+                u_out = clean_butterfly_read_infer(u_mid, S_out, coda_p, u_mid, eps=eps, is_coda=True)
+            else:
+                u_out = u_mid
+            return u_out, M_out, S_out
+
+        def _cav_step_fused(M_in, h_out, u_in, step, blk, is_last, M_out_buf, S_hat):
+            is_wrap = (blk == n_blocks - 1) and (not is_last)
+            use_coda = (blk == n_blocks - 1) and is_last
+            base_next = h0 if (is_wrap and not unified) else h_out
+            M_out, u_mid = clean_butterfly_cavity_infer_bank(
+                M_in, h_out, u_in, base_next, S_hat, c_static_by_step[step][blk],
+                unified_read=unified,
+                W_y_f32=W_y,
+                W_y_T_f32=W_y_T,
+                W_geo_f32=W_geo,
+                A_slot_f32=A_slot,
+                theta_scale=theta_scale,
+                init_theta=init_theta,
+                M_out=M_out_buf,
+            )
+            if unified and is_wrap:
+                u_out = clean_butterfly_read_infer(h0, S_hat, wrap_p_by_step[step], h0, eps=eps, is_coda=True)
+            elif use_coda:
+                u_out = clean_butterfly_read_infer(u_mid, S_hat, coda_p, u_mid, eps=eps, is_coda=True)
+            else:
+                u_out = u_mid
+            return u_out, M_out
+
+        if use_fused_triton:
+            _, S_hat = bc50_init_bank_infer(h0)
+            if do_2stage_prefill:
+                captured_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                M_a = torch.zeros((T, slots, H), device=prelude.device, dtype=prelude.dtype)
+                M_a_buf = torch.empty_like(M_a)
+                u_a = prelude
+                for step in range(self._active_steps):
+                    is_last = step == self._active_steps - 1
+                    for blk in range(n_blocks):
+                        h = u_a
+                        for offset in range(blk * bsize, (blk + 1) * bsize):
+                            layer = layers_op[self._first + offset]
+                            x_attn = _attn_read(layer, step, offset, h, S_hat)
+                            if is_last:
+                                attn_out, kv_c = layer.attention_capture_kv(x_attn, step)
+                                captured_kv[offset] = kv_c
+                            else:
+                                attn_out = layer.attention(x_attn, step)
+                            h = _mlp_step(layer, step, offset, h + attn_out, S_hat)
+                        u_a, M_next = _cav_step_fused(M_a, h, u_a, step, blk, is_last, M_a_buf, S_hat)
+                        M_a, M_a_buf = M_next, M_a
+
+                M = torch.zeros((T, slots, H), device=prelude.device, dtype=prelude.dtype)
+                M_buf = torch.empty_like(M)
+                u = prelude
+                S_hat[:, 1:5].zero_()
+                for step in range(self._active_steps):
+                    is_last = step == self._active_steps - 1
+                    for blk in range(n_blocks):
+                        h = u
+                        for offset in range(blk * bsize, (blk + 1) * bsize):
+                            layer = layers_op[self._first + offset]
+                            x_attn = _attn_read(layer, step, offset, h, S_hat)
+                            if not is_last:
+                                kl, vl = captured_kv[offset]
+                                attn_out = layer.attention_self_live_prefill(x_attn, kl, vl, step)
+                            else:
+                                attn_out = layer.attention(x_attn, step)
+                            h = _mlp_step(layer, step, offset, h + attn_out, S_hat)
+                        u, M_next = _cav_step_fused(M, h, u, step, blk, is_last, M_buf, S_hat)
+                        M, M_buf = M_next, M
+            else:
+                M = torch.zeros((T, slots, H), device=prelude.device, dtype=prelude.dtype)
+                M_buf = torch.empty_like(M)
+                u = prelude
+                for step in range(self._active_steps):
+                    is_last = step == self._active_steps - 1
+                    for blk in range(n_blocks):
+                        h = u
+                        for offset in range(blk * bsize, (blk + 1) * bsize):
+                            layer = layers_op[self._first + offset]
+                            x_attn = _attn_read(layer, step, offset, h, S_hat)
+                            attn_out = layer.attention(x_attn, step)
+                            h = _mlp_step(layer, step, offset, h + attn_out, S_hat)
+                        u, M_next = _cav_step_fused(M, h, u, step, blk, is_last, M_buf, S_hat)
+                        M, M_buf = M_next, M
+        elif do_2stage_prefill:
+            captured_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            M_a = torch.zeros((T, slots, H), device=prelude.device, dtype=prelude.dtype)
+            u_a = prelude
+            S_hat_a = clean_butterfly_build_bank(h0, M_a)
+            for step in range(self._active_steps):
+                is_last = step == self._active_steps - 1
+                for blk in range(n_blocks):
+                    h = u_a
+                    for offset in range(blk * bsize, (blk + 1) * bsize):
+                        layer = layers_op[self._first + offset]
+                        x_attn = _attn_read(layer, step, offset, h, S_hat_a)
+                        if is_last:
+                            attn_out, kv_c = layer.attention_capture_kv(x_attn, step)
+                            captured_kv[offset] = kv_c
+                        else:
+                            attn_out = layer.attention(x_attn, step)
+                        h = _mlp_step(layer, step, offset, h + attn_out, S_hat_a)
+                    u_a, M_a, S_hat_a = _cav_step(M_a, h, u_a, S_hat_a, step, blk, is_last)
+
+            M = torch.zeros((T, slots, H), device=prelude.device, dtype=prelude.dtype)
+            u = prelude
+            S_hat = clean_butterfly_build_bank(h0, M)
+            for step in range(self._active_steps):
+                is_last = step == self._active_steps - 1
+                for blk in range(n_blocks):
+                    h = u
+                    for offset in range(blk * bsize, (blk + 1) * bsize):
+                        layer = layers_op[self._first + offset]
+                        x_attn = _attn_read(layer, step, offset, h, S_hat)
+                        if not is_last:
+                            kl, vl = captured_kv[offset]
+                            attn_out = layer.attention_self_live_prefill(x_attn, kl, vl, step)
+                        else:
+                            attn_out = layer.attention(x_attn, step)
+                        h = _mlp_step(layer, step, offset, h + attn_out, S_hat)
+                    u, M, S_hat = _cav_step(M, h, u, S_hat, step, blk, is_last)
+        else:
+            M = torch.zeros((T, slots, H), device=prelude.device, dtype=prelude.dtype)
+            u = prelude
+            S_hat = clean_butterfly_build_bank(h0, M)
+            for step in range(self._active_steps):
+                is_last = step == self._active_steps - 1
+                for blk in range(n_blocks):
+                    h = u
+                    for offset in range(blk * bsize, (blk + 1) * bsize):
+                        layer = layers_op[self._first + offset]
+                        x_attn = _attn_read(layer, step, offset, h, S_hat)
+                        attn_out = layer.attention(x_attn, step)
+                        h = _mlp_step(layer, step, offset, h + attn_out, S_hat)
+                    u, M, S_hat = _cav_step(M, h, u, S_hat, step, blk, is_last)
+
+        return self.normed(run(layers_op[self._last :], u))
 
     def _hidden_bc8(self, prelude: torch.Tensor, layers_op: list, do_2stage_prefill: bool) -> torch.Tensor:
         if not hasattr(self, "_bc8_layer_reads_by_step"):
@@ -830,6 +1180,8 @@ class Model(LoopModel):
             if seqlens_q and max(seqlens_q) > 1:
                 do_2stage_prefill = True
 
+        if self._residual_mode == "clean_butterfly_res":
+            return self._hidden_bc10(prelude, layers_op, do_2stage_prefill)
         if self._residual_mode == "butterfly_cavity_bc80":
             return self._hidden_bc8(prelude, layers_op, do_2stage_prefill)
         if self._residual_mode in ("butterfly_cavity_bc70", "butterfly_cavity_bc70_pure"):

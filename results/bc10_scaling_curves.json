@@ -1,0 +1,257 @@
+{
+  "title": "CleanButterflyRes (BC-10) Paired Pure-SFT Training Curves (1.7B & 4B, Seed=42)",
+  "bc10h_4b": {
+    "extra_params": 42059,
+    "ratio_vs_official_4b": 0.0613,
+    "compression_vs_official_4b": 16.31,
+    "max_step_harvested": 281,
+    "vs_official_4b": {
+      "steps_101_150": {
+        "window": [
+          101,
+          150
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": -0.05167,
+        "win_rate_pct": 100.0,
+        "run_clip_pct": 14.0,
+        "base_clip_pct": 88.0
+      },
+      "steps_151_200": {
+        "window": [
+          151,
+          200
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": -0.021156,
+        "win_rate_pct": 100.0,
+        "run_clip_pct": 16.0,
+        "base_clip_pct": 30.0
+      },
+      "steps_201_250": {
+        "window": [
+          201,
+          250
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": -0.013568,
+        "win_rate_pct": 100.0,
+        "run_clip_pct": 20.0,
+        "base_clip_pct": 34.0
+      },
+      "last_50": {
+        "window": [
+          232,
+          281
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": -0.010784,
+        "win_rate_pct": 100.0,
+        "run_clip_pct": 26.0,
+        "base_clip_pct": 30.0
+      }
+    },
+    "vs_bc90_4b_ps": {
+      "steps_101_150": {
+        "window": [
+          101,
+          150
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": -0.000512,
+        "win_rate_pct": 88.0,
+        "run_clip_pct": 14.0,
+        "base_clip_pct": 32.0
+      },
+      "steps_151_200": {
+        "window": [
+          151,
+          200
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": -0.000284,
+        "win_rate_pct": 70.0,
+        "run_clip_pct": 16.0,
+        "base_clip_pct": 30.0
+      },
+      "steps_201_250": {
+        "window": [
+          201,
+          250
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": -0.000662,
+        "win_rate_pct": 80.0,
+        "run_clip_pct": 20.0,
+        "base_clip_pct": 52.0
+      },
+      "last_50": {
+        "window": [
+          232,
+          281
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": -0.001036,
+        "win_rate_pct": 90.0,
+        "run_clip_pct": 26.0,
+        "base_clip_pct": 38.0
+      }
+    },
+    "vs_bc82_4b_ps": {
+      "steps_101_150": {
+        "window": [
+          101,
+          150
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": 0.000188,
+        "win_rate_pct": 32.0,
+        "run_clip_pct": 14.0,
+        "base_clip_pct": 26.0
+      },
+      "steps_151_200": {
+        "window": [
+          151,
+          200
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": -0.000572,
+        "win_rate_pct": 86.0,
+        "run_clip_pct": 16.0,
+        "base_clip_pct": 38.0
+      },
+      "steps_201_250": {
+        "window": [
+          201,
+          250
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": -8e-05,
+        "win_rate_pct": 58.0,
+        "run_clip_pct": 20.0,
+        "base_clip_pct": 30.0
+      },
+      "last_50": {
+        "window": [
+          232,
+          281
+        ],
+        "n_steps": 50,
+        "mean_delta_ce": 0.00026,
+        "win_rate_pct": 28.0,
+        "run_clip_pct": 26.0,
+        "base_clip_pct": 18.0
+      }
+    }
+  },
+  "bc10_1.7b": {
+    "bc10e_1.7b": {
+      "extra_params": 819,
+      "compression_vs_official_1.7b": 530.13,
+      "max_step_harvested": 1000,
+      "last_100_vs_official_1.7b": {
+        "window": [
+          901,
+          1000
+        ],
+        "n_steps": 100,
+        "mean_delta_ce": -0.002375,
+        "win_rate_pct": 100.0,
+        "run_clip_pct": 0.0,
+        "base_clip_pct": 0.0
+      },
+      "last_100_vs_bc90_1.7b_ps": {
+        "window": [
+          901,
+          1000
+        ],
+        "n_steps": 100,
+        "mean_delta_ce": 0.001219,
+        "win_rate_pct": 0.0,
+        "run_clip_pct": 0.0,
+        "base_clip_pct": 0.0
+      }
+    },
+    "bc10f_1.7b": {
+      "extra_params": 33523,
+      "compression_vs_official_1.7b": 12.95,
+      "max_step_harvested": 1000,
+      "last_100_vs_official_1.7b": {
+        "window": [
+          901,
+          1000
+        ],
+        "n_steps": 100,
+        "mean_delta_ce": -0.002945,
+        "win_rate_pct": 100.0,
+        "run_clip_pct": 0.0,
+        "base_clip_pct": 0.0
+      },
+      "last_100_vs_bc90_1.7b_ps": {
+        "window": [
+          901,
+          1000
+        ],
+        "n_steps": 100,
+        "mean_delta_ce": 0.000649,
+        "win_rate_pct": 2.0,
+        "run_clip_pct": 0.0,
+        "base_clip_pct": 0.0
+      }
+    },
+    "bc10d_1.7b": {
+      "extra_params": 33523,
+      "compression_vs_official_1.7b": 12.95,
+      "max_step_harvested": 1000,
+      "last_100_vs_official_1.7b": {
+        "window": [
+          901,
+          1000
+        ],
+        "n_steps": 100,
+        "mean_delta_ce": -0.002659,
+        "win_rate_pct": 100.0,
+        "run_clip_pct": 0.0,
+        "base_clip_pct": 0.0
+      },
+      "last_100_vs_bc90_1.7b_ps": {
+        "window": [
+          901,
+          1000
+        ],
+        "n_steps": 100,
+        "mean_delta_ce": 0.000935,
+        "win_rate_pct": 0.0,
+        "run_clip_pct": 0.0,
+        "base_clip_pct": 0.0
+      }
+    },
+    "bc10h_1.7b": {
+      "extra_params": 33667,
+      "compression_vs_official_1.7b": 12.9,
+      "max_step_harvested": 777,
+      "last_100_vs_official_1.7b": {
+        "window": [
+          678,
+          777
+        ],
+        "n_steps": 100,
+        "mean_delta_ce": -0.004131,
+        "win_rate_pct": 100.0,
+        "run_clip_pct": 1.0,
+        "base_clip_pct": 0.0
+      },
+      "last_100_vs_bc90_1.7b_ps": {
+        "window": [
+          678,
+          777
+        ],
+        "n_steps": 100,
+        "mean_delta_ce": 0.000598,
+        "win_rate_pct": 4.0,
+        "run_clip_pct": 1.0,
+        "base_clip_pct": 0.0
+      }
+    }
+  }
+}

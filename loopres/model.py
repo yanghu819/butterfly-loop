@@ -57,6 +57,12 @@ from loopres.butterfly_cavity_80 import (
     bc80_read_sublayer,
     make_bc8_k_slots,
 )
+from loopres.clean_butterfly_res import (
+    CleanButterflyRes,
+    bc10_step_phase,
+    clean_butterfly_build_bank,
+    clean_butterfly_read,
+)
 from loopres.self_live_fa2 import PackedDocMeta, build_packed_doc_meta, self_live_varlen_fa2
 
 
@@ -112,6 +118,19 @@ class LoopResConfig(Qwen3Config):
         bc8_depth_bias_scale: float = 0.0,
         bc9_step_phase: bool = False,
         bc9_wrap_carry: bool = False,
+        clean_butterfly_slots: int = 4,
+        clean_butterfly_unified_read: bool = False,
+        clean_butterfly_dynamic_y: bool = False,
+        clean_butterfly_geo_gate: bool = False,
+        clean_butterfly_shared_bank_gate: bool = False,
+        clean_butterfly_theta_scale: float = 1.0,
+        clean_butterfly_init_theta: float | None = None,
+        clean_butterfly_init_gamma: float = 0.90,
+        clean_butterfly_init_read: float = 0.0,
+        clean_butterfly_bh_init: float = 4.0,
+        clean_butterfly_coda_bh_init: float = -1.0,
+        clean_butterfly_cavity_lr: float = 4.0e-4,
+        clean_butterfly_read_lr: float = 4.0e-3,
         **kwargs: Any,
     ) -> None:
         first, last = loop_layers
@@ -123,6 +142,7 @@ class LoopResConfig(Qwen3Config):
             "butterfly_cavity_bc50",
             "butterfly_cavity_bc70", "butterfly_cavity_bc70_pure",
             "butterfly_cavity_bc80",
+            "clean_butterfly_res",
         )
         if residual_mode not in ("attn_res", *_bc_modes):
             raise ValueError(f"Unsupported residual_mode={residual_mode!r}")
@@ -154,6 +174,23 @@ class LoopResConfig(Qwen3Config):
         self.bc8_depth_bias_scale = float(bc8_depth_bias_scale)
         self.bc9_step_phase = bool(bc9_step_phase)
         self.bc9_wrap_carry = bool(bc9_wrap_carry)
+        if int(clean_butterfly_slots) not in (2, 4):
+            raise ValueError(f"clean_butterfly_slots must be 2 or 4, got {clean_butterfly_slots}")
+        self.clean_butterfly_slots = int(clean_butterfly_slots)
+        self.clean_butterfly_unified_read = bool(clean_butterfly_unified_read)
+        self.clean_butterfly_dynamic_y = bool(clean_butterfly_dynamic_y)
+        self.clean_butterfly_geo_gate = bool(clean_butterfly_geo_gate)
+        self.clean_butterfly_shared_bank_gate = bool(clean_butterfly_shared_bank_gate)
+        if self.clean_butterfly_shared_bank_gate and not self.clean_butterfly_dynamic_y:
+            raise ValueError("clean_butterfly_shared_bank_gate=True requires clean_butterfly_dynamic_y=True")
+        self.clean_butterfly_theta_scale = float(clean_butterfly_theta_scale)
+        self.clean_butterfly_init_theta = None if clean_butterfly_init_theta is None else float(clean_butterfly_init_theta)
+        self.clean_butterfly_init_gamma = float(clean_butterfly_init_gamma)
+        self.clean_butterfly_init_read = float(clean_butterfly_init_read)
+        self.clean_butterfly_bh_init = float(clean_butterfly_bh_init)
+        self.clean_butterfly_coda_bh_init = float(clean_butterfly_coda_bh_init)
+        self.clean_butterfly_cavity_lr = float(clean_butterfly_cavity_lr)
+        self.clean_butterfly_read_lr = float(clean_butterfly_read_lr)
         super().__init__(**kwargs)
 
 
@@ -255,6 +292,11 @@ class LoopLayer(Qwen3DecoderLayer):
         bc9_step_psi1: float = 0.0,
         bc9_step_psi2: float = 0.0,
         bc9_read_scale: float = 0.0,
+        bc10_read: bool = False,
+        bc10_psi1: float = 0.0,
+        bc10_psi2: float = 0.0,
+        bc10_attn_stats: Any = None,
+        bc10_mlp_stats: Any = None,
         **attention,
     ):
         # 1. Attention: read sources, add attention output to block update sum
@@ -264,7 +306,18 @@ class LoopLayer(Qwen3DecoderLayer):
             read = loopres_read(pairs, self.attn_loop_key[step], self.attn_content_key[step], self.attn_content_norm)
 
         normed_q = None
-        if s_hat is not None and bc8_k_slots is not None:
+        if s_hat is not None and bc10_read:
+            _acc_dt = torch.float64 if read.dtype == torch.float64 else torch.float32
+            _p_attn = (
+                self.bc10_attn_p[0].to(_acc_dt)
+                + bc10_psi1 * self.bc10_attn_p[1].to(_acc_dt)
+                + bc10_psi2 * self.bc10_attn_p[2].to(_acc_dt)
+            )
+            normed_read = clean_butterfly_read(
+                read, s_hat, _p_attn, self.input_layernorm.weight,
+                eps=self.input_layernorm.variance_epsilon, is_coda=False, stats_out=bc10_attn_stats,
+            )
+        elif s_hat is not None and bc8_k_slots is not None:
             _acc_dt = torch.float64 if read.dtype == torch.float64 else torch.float32
             _has_sp = (bc9_read_scale != 0.0) and hasattr(self, "bc9_mlp_step")
             if bc8_mudd_q:
@@ -336,7 +389,19 @@ class LoopLayer(Qwen3DecoderLayer):
         if sources is not None:
             pairs = [*sources, (hidden_states, update_key)]
             read = loopres_read(pairs, self.mlp_loop_key[step], self.mlp_content_key[step], self.mlp_content_norm)
-        if s_hat is not None and bc8_k_slots is not None:
+        if s_hat is not None and bc10_read:
+            _mlp_acc_dt = torch.float64 if read.dtype == torch.float64 else torch.float32
+            _p_mlp = (
+                self.bc10_mlp_p[0].to(_mlp_acc_dt)
+                + bc10_psi1 * self.bc10_mlp_p[1].to(_mlp_acc_dt)
+                + bc10_psi2 * self.bc10_mlp_p[2].to(_mlp_acc_dt)
+            )
+            normed_mlp = clean_butterfly_read(
+                read, s_hat, _p_mlp, self.post_attention_layernorm.weight,
+                eps=self.post_attention_layernorm.variance_epsilon, is_coda=False, stats_out=bc10_mlp_stats,
+            )
+            out = hidden_states + self.mlp(normed_mlp)
+        elif s_hat is not None and bc8_k_slots is not None:
             _mlp_acc_dt = torch.float64 if read.dtype == torch.float64 else torch.float32
             _mlp_pb = (
                 bc9_read_scale * (bc9_step_psi1 * self.bc9_mlp_step[0].to(_mlp_acc_dt) + bc9_step_psi2 * self.bc9_mlp_step[1].to(_mlp_acc_dt))
@@ -390,6 +455,14 @@ class LoopResModel(Qwen3Model):
                 layer.bc7_attn_q = nn.Parameter(torch.zeros(hidden))
                 layer.bc7_mlp_p = nn.Parameter(torch.zeros(hidden))
                 layer.bc7_mlp_q = nn.Parameter(torch.zeros(hidden))
+            elif first <= index < last and residual_mode == "clean_butterfly_res":
+                _slots = int(getattr(config, "clean_butterfly_slots", 4))
+                _bh = float(getattr(config, "clean_butterfly_bh_init", 4.0))
+                layer.bc10_attn_p = nn.Parameter(torch.zeros(3, _slots + 3))
+                layer.bc10_mlp_p = nn.Parameter(torch.zeros(3, _slots + 3))
+                with torch.no_grad():
+                    layer.bc10_attn_p[0, 0] = _bh
+                    layer.bc10_mlp_p[0, 0] = _bh
             elif first <= index < last and residual_mode == "butterfly_cavity_bc80":
                 _cos = bool(getattr(config, "bc8_cosine_read", False))
                 _mq = bool(getattr(config, "bc8_mudd_q", True))
@@ -418,7 +491,31 @@ class LoopResModel(Qwen3Model):
             elif index >= last:
                 layer.self_attn.layer_idx = index if share_last else index + (config.steps - 1) * (last - first)
 
-        if residual_mode == "butterfly_cavity_bc80":
+        if residual_mode == "clean_butterfly_res":
+            _n_blocks = int(getattr(config, "macro_blocks", 7))
+            _slots = int(getattr(config, "clean_butterfly_slots", 4))
+            _unified = bool(getattr(config, "clean_butterfly_unified_read", False))
+            _dyn_y = bool(getattr(config, "clean_butterfly_dynamic_y", False))
+            _theta = getattr(config, "clean_butterfly_init_theta", None)
+            if _theta is None:
+                _theta = math.pi / (2.0 * float(_n_blocks) * float(max(int(config.steps), 1)))
+            self.bc10_cavity = CleanButterflyRes(
+                hidden_size=hidden,
+                n_blocks=_n_blocks,
+                slots=_slots,
+                unified_read=_unified,
+                dynamic_y=_dyn_y,
+                geo_gate=bool(getattr(config, "clean_butterfly_geo_gate", False)),
+                shared_bank_gate=bool(getattr(config, "clean_butterfly_shared_bank_gate", False)),
+                theta_scale=float(getattr(config, "clean_butterfly_theta_scale", 1.0)),
+                init_theta=float(_theta),
+                init_gamma=float(getattr(config, "clean_butterfly_init_gamma", 0.90)),
+                init_read=float(getattr(config, "clean_butterfly_init_read", 0.0)),
+                bh_init=float(getattr(config, "clean_butterfly_bh_init", 4.0)),
+                coda_bh_init=float(getattr(config, "clean_butterfly_coda_bh_init", -1.0)),
+            )
+            self._last_bc10_telemetry = None
+        elif residual_mode == "butterfly_cavity_bc80":
             _cos = bool(getattr(config, "bc8_cosine_read", False))
             _core_len = last - first
             _bc8_mb = int(getattr(config, "bc8_macro_blocks", 0))
@@ -517,6 +614,10 @@ class LoopResModel(Qwen3Model):
             )
 
     def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, CleanButterflyRes):
+            if not getattr(module.b_base, "_is_hf_initialized", False):
+                module.reset_parameters()
+            return
         if isinstance(module, (ButterflyCavity50Block, ButterflyCavity70PureBlock)):
             if not getattr(module.b_ctrl, "_is_hf_initialized", False):
                 module.reset_parameters()
@@ -567,6 +668,13 @@ class LoopResModel(Qwen3Model):
         elif isinstance(module, LoopLayer) and hasattr(module, "bc7_attn_p"):
             for name in ("bc7_attn_p", "bc7_attn_q", "bc7_mlp_p", "bc7_mlp_q"):
                 fill(getattr(module, name))
+        elif isinstance(module, LoopLayer) and hasattr(module, "bc10_mlp_p"):
+            _bh = float(getattr(self.config, "clean_butterfly_bh_init", 4.0))
+            for name in ("bc10_attn_p", "bc10_mlp_p"):
+                param = getattr(module, name)
+                if not getattr(param, "_is_hf_initialized", False):
+                    param.data.zero_()
+                    param.data[0, 0] = _bh
         elif isinstance(module, LoopLayer) and hasattr(module, "bc8_mlp_p"):
             for name in (
                 "bc8_q_p", "bc8_q_q", "bc8_kv_p", "bc8_kv_q",
@@ -576,6 +684,243 @@ class LoopResModel(Qwen3Model):
                 if hasattr(module, name):
                     fill(getattr(module, name))
 
+
+    def _forward_bc10_core(
+        self,
+        prelude: torch.Tensor,
+        attention: dict[str, Any],
+        past_key_values: DynamicCache | None,
+        position_ids: torch.LongTensor,
+    ) -> torch.Tensor:
+        first, last = self.config.loop_layers
+        core_len = last - first
+        n_blocks = int(getattr(self.config, "macro_blocks", 7))
+        bsize = core_len // n_blocks
+        steps = int(getattr(self, "_active_steps", None) or self.config.steps)
+        share_last = getattr(self.config, "kv_mode", "per_step") == "share_last"
+        eps = float(self.config.rms_norm_eps)
+        cav = self.bc10_cavity
+        slots = cav.slots
+        unified_read = cav.unified_read
+        wy_grad_scale = 1.0 / float(n_blocks * max(steps, 1))
+
+        bsz, seq_q, hidden = prelude.shape
+        N = bsz * seq_q
+        h0 = prelude.reshape(N, hidden)
+        attn_stats = _StatsSink()
+        mlp_stats = _StatsSink()
+        coda_stats: list[torch.Tensor] = []
+        wrap_stats: list[torch.Tensor] = []
+
+        gc_cavity = (
+            self.training
+            and torch.is_grad_enabled()
+            and (
+                getattr(self, "gradient_checkpointing", False)
+                or any(getattr(self.layers[i], "gradient_checkpointing", False) for i in range(first, last))
+            )
+        )
+
+        def _cavity_and_bank(
+            M_in: torch.Tensor,
+            h_out: torch.Tensor,
+            u_in: torch.Tensor,
+            h0_in: torch.Tensor,
+            S_in: torch.Tensor,
+            step_i: int,
+            blk_i: int,
+            is_wrap: bool,
+            use_coda: bool,
+            record_stats: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            y_2d = h_out.reshape(N, hidden)
+            u_2d = u_in.reshape(N, hidden)
+            psi1, psi2 = bc10_step_phase(step_i, steps)
+            base_next = h0_in if (is_wrap and not unified_read) else y_2d
+            M_out, u_mid = cav(
+                M_in, y_2d, u_2d, base_next, blk_i, psi1, psi2,
+                wy_grad_scale=wy_grad_scale,
+                m_hat=S_in[:, 1:] if (cav.geo_gate or cav.shared_bank_gate) else None,
+            )
+            S_out = clean_butterfly_build_bank(h0_in, M_out)
+            if unified_read and is_wrap:
+                acc_dt = torch.float64 if h0_in.dtype == torch.float64 else torch.float32
+                p_wrap_s = cav.eval_wrap_p(psi1, acc_dt)
+                u_out = clean_butterfly_read(
+                    h0_in, S_out, p_wrap_s, h0_in, eps=eps, is_coda=True,
+                    stats_out=wrap_stats if record_stats else None,
+                ).reshape(bsz, seq_q, hidden)
+            elif use_coda:
+                u_out = clean_butterfly_read(
+                    u_mid, S_out, cav.p_coda, u_mid, eps=eps, is_coda=True,
+                    stats_out=coda_stats if record_stats else None,
+                ).reshape(bsz, seq_q, hidden)
+            else:
+                u_out = u_mid.reshape(bsz, seq_q, hidden)
+            return u_out, M_out, S_out
+
+        if share_last and steps > 1 and (past_key_values is None or seq_q > 1):
+            doc_meta = build_packed_doc_meta(position_ids)
+            captured_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            attn_no_cache = dict(attention)
+            attn_no_cache[_ATTN_CACHE_KW] = None
+
+            saved_gc = [getattr(self.layers[i], "gradient_checkpointing", False) for i in range(first, last)]
+            try:
+                for i in range(first, last):
+                    self.layers[i].gradient_checkpointing = False
+                with torch.no_grad():
+                    h0_a = h0.detach()
+                    M_a = torch.zeros((N, slots, hidden), device=prelude.device, dtype=prelude.dtype)
+                    u_a = prelude.detach()
+                    S_hat_a = clean_butterfly_build_bank(h0_a, M_a)
+                    for step in range(steps):
+                        do_cap = step == steps - 1
+                        psi1, psi2 = bc10_step_phase(step, steps)
+                        for blk_i in range(n_blocks):
+                            h_a = u_a
+                            for offset in range(blk_i * bsize, (blk_i + 1) * bsize):
+                                idx = first + offset
+                                self.layers[idx].self_attn.layer_idx = idx
+                                res_l = self.layers[idx](
+                                    h_a,
+                                    capture_kv=do_cap,
+                                    s_hat=S_hat_a,
+                                    bc10_read=True,
+                                    bc10_psi1=psi1,
+                                    bc10_psi2=psi2,
+                                    **attn_no_cache,
+                                )
+                                if do_cap:
+                                    h_a, captured_kv[idx] = res_l
+                                else:
+                                    h_a = res_l
+                            is_wrap = (blk_i == n_blocks - 1) and (step < steps - 1)
+                            use_coda = (blk_i == n_blocks - 1) and (step == steps - 1)
+                            u_a, M_a, S_hat_a = _cavity_and_bank(M_a, h_a, u_a, h0_a, S_hat_a, step, blk_i, is_wrap, use_coda, False)
+            finally:
+                for i, flag in zip(range(first, last), saved_gc):
+                    self.layers[i].gradient_checkpointing = flag
+
+            M = torch.zeros((N, slots, hidden), device=prelude.device, dtype=prelude.dtype)
+            u = prelude
+            S_hat = clean_butterfly_build_bank(h0, M)
+            for step in range(steps):
+                is_final = step == steps - 1
+                psi1, psi2 = bc10_step_phase(step, steps)
+                step_attn = attention if (is_final and past_key_values is not None) else attn_no_cache
+                for blk_i in range(n_blocks):
+                    h = u
+                    for offset in range(blk_i * bsize, (blk_i + 1) * bsize):
+                        idx = first + offset
+                        layer = self.layers[idx]
+                        layer.self_attn.layer_idx = idx
+                        pk, pv = (None, None) if is_final else captured_kv[idx]
+                        h = layer(
+                            h,
+                            doc_meta=None if is_final else doc_meta,
+                            past_k=pk,
+                            past_v=pv,
+                            s_hat=S_hat,
+                            bc10_read=True,
+                            bc10_psi1=psi1,
+                            bc10_psi2=psi2,
+                            bc10_attn_stats=attn_stats,
+                            bc10_mlp_stats=mlp_stats,
+                            **step_attn,
+                        )
+                    is_wrap = (blk_i == n_blocks - 1) and (step < steps - 1)
+                    use_coda = (blk_i == n_blocks - 1) and (step == steps - 1)
+                    if gc_cavity:
+                        u, M, S_hat = grad_checkpoint(
+                            _cavity_and_bank, M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, True, use_reentrant=False
+                        )
+                    else:
+                        u, M, S_hat = _cavity_and_bank(M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, True)
+        else:
+            M = torch.zeros((N, slots, hidden), device=prelude.device, dtype=prelude.dtype)
+            u = prelude
+            S_hat = clean_butterfly_build_bank(h0, M)
+            for step in range(steps):
+                overwrite = share_last and (step > 0) and (past_key_values is not None)
+                psi1, psi2 = bc10_step_phase(step, steps)
+                for blk_i in range(n_blocks):
+                    h = u
+                    for offset in range(blk_i * bsize, (blk_i + 1) * bsize):
+                        idx = first + offset
+                        layer = self.layers[idx]
+                        layer.self_attn.layer_idx = idx if share_last else idx + step * core_len
+                        h = layer(
+                            h,
+                            overwrite_cache=overwrite,
+                            s_hat=S_hat,
+                            bc10_read=True,
+                            bc10_psi1=psi1,
+                            bc10_psi2=psi2,
+                            bc10_attn_stats=attn_stats,
+                            bc10_mlp_stats=mlp_stats,
+                            **attention,
+                        )
+                    is_wrap = (blk_i == n_blocks - 1) and (step < steps - 1)
+                    use_coda = (blk_i == n_blocks - 1) and (step == steps - 1)
+                    if gc_cavity:
+                        u, M, S_hat = grad_checkpoint(
+                            _cavity_and_bank, M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, True, use_reentrant=False
+                        )
+                    else:
+                        u, M, S_hat = _cavity_and_bank(M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, True)
+
+        if self.training and unified_read and steps <= 1:
+            u = u + 0.0 * cav.p_wrap.sum().to(u.dtype)
+
+        with torch.no_grad():
+            attn_stack = torch.stack(attn_stats.items) if attn_stats.items else None
+            mlp_stack = torch.stack(mlp_stats.items) if mlp_stats.items else None
+            coda_w = coda_stats[-1] if coda_stats else None
+            wrap_stack = torch.stack(wrap_stats) if wrap_stats else None
+            tel: dict[str, float] = {
+                "bc10_attn_replace": (1.0 - float(attn_stack[:, 0].mean().item())) if attn_stack is not None else 0.0,
+                "bc10_mlp_replace": (1.0 - float(mlp_stack[:, 0].mean().item())) if mlp_stack is not None else 0.0,
+                "bc10_coda_replace": (1.0 - float(coda_w[0].item())) if coda_w is not None else 0.0,
+                "bc10_coda_h0_w": float(coda_w[1].item()) if coda_w is not None else 0.0,
+                "bc10_u_coda_rms": float(u.float().square().mean().sqrt().item()),
+                "bc10_m_rms": float(M.float().square().mean().sqrt().item()),
+            }
+            if wrap_stack is not None:
+                tel["bc10_wrap_replace"] = 1.0 - float(wrap_stack[:, 0].mean().item())
+            tau_parts = []
+            for st in (attn_stack, mlp_stack, wrap_stack):
+                if st is not None and st.shape[-1] >= 3:
+                    tau_parts.append(st[:, 2])
+            if coda_w is not None and coda_w.numel() >= 3:
+                tau_parts.append(coda_w[2:3])
+            tel["bc10_tau_mean"] = float(torch.cat(tau_parts).mean().item()) if tau_parts else 0.0
+            bb = cav.b_base.detach()
+            if hasattr(bb, "full_tensor"):
+                bb = bb.full_tensor()
+            bb = bb.float()
+            nt, ns = cav.n_theta, cav.slots
+            th_base = bb[:nt]
+            if cav.theta_scale != 1.0:
+                th_base = cav.init_theta + cav.theta_scale * (th_base - cav.init_theta)
+            tel["bc10_theta_rms"] = float(th_base.square().mean().sqrt().item())
+            tel["bc10_damp_mean"] = float(torch.sigmoid(bb[nt : nt + ns]).mean().item())
+            if not unified_read:
+                tel["bc10_r_rms"] = float(bb[nt + 2 * ns : nt + 3 * ns].square().mean().sqrt().item())
+            if cav.geo_gate:
+                wg = cav.W_geo.detach()
+                if hasattr(wg, "full_tensor"):
+                    wg = wg.full_tensor()
+                tel["bc10_wgeo_rms"] = float(wg.float().square().mean().sqrt().item())
+            if cav.shared_bank_gate:
+                aslot = cav.A_slot.detach()
+                if hasattr(aslot, "full_tensor"):
+                    aslot = aslot.full_tensor()
+                aslot_f = aslot.float()
+                tel["bc10_aslot_y_rms"] = float(aslot_f[0].square().mean().sqrt().item())
+                tel["bc10_aslot_m_rms"] = float(aslot_f[1:].square().mean().sqrt().item())
+            self._last_bc10_telemetry = tel
+        return u
 
     def _forward_bc8_core(
         self,
@@ -1249,6 +1594,11 @@ class LoopResModel(Qwen3Model):
             prelude = layer(prelude, **attention)
 
         rmode = getattr(self.config, "residual_mode", "attn_res")
+        if rmode == "clean_butterfly_res":
+            hidden_states = self._forward_bc10_core(prelude, attention, past_key_values, position_ids)
+            for layer in self.layers[last:]:
+                hidden_states = layer(hidden_states, **attention)
+            return BaseModelOutputWithPast(last_hidden_state=self.norm(hidden_states), past_key_values=past_key_values)
         if rmode == "butterfly_cavity_bc80":
             hidden_states = self._forward_bc8_core(prelude, attention, past_key_values, position_ids)
             for layer in self.layers[last:]:
@@ -1389,6 +1739,10 @@ class LoopResForCausalLM(Qwen3ForCausalLM):
     config_class = LoopResConfig
 
     def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, CleanButterflyRes):
+            if not getattr(module.b_base, "_is_hf_initialized", False):
+                module.reset_parameters()
+            return
         if isinstance(module, (ButterflyCavity50Block, ButterflyCavity70PureBlock)):
             if not getattr(module.b_ctrl, "_is_hf_initialized", False):
                 module.reset_parameters()
@@ -1427,8 +1781,19 @@ def init_missing_loopres_params(model: nn.Module, missing_keys: list[str], seed:
                     param.fill_(1.0)
                 else:
                     param.zero_()
+            _bc10_bh = float(getattr(getattr(model, "config", None), "clean_butterfly_bh_init", 4.0))
+            for pname, param in model.named_parameters():
+                if pname in missing_set and pname.endswith((".bc10_attn_p", ".bc10_mlp_p")):
+                    param.zero_()
+                    param[0, 0] = _bc10_bh
             for mname, mod in model.named_modules():
-                if isinstance(mod, (ButterflyCavity50Block, ButterflyCavity70PureBlock)):
+                if isinstance(mod, CleanButterflyRes):
+                    if f"{mname}.b_base" in missing_set:
+                        mod.reset_parameters()
+                    elif mod.shared_bank_gate and f"{mname}.A_slot" in missing_set:
+                        mod.A_slot.fill_(0.25)
+                        mod.A_slot[0] = 1.0
+                elif isinstance(mod, (ButterflyCavity50Block, ButterflyCavity70PureBlock)):
                     if f"{mname}.b_ctrl" in missing_set:
                         mod.reset_parameters()
             for bname, buf in model.named_buffers():

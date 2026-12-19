@@ -106,9 +106,55 @@ def load_state(directory: Path, train_model: TrainModel, optimizer, rank: int) -
     return json.loads((directory / "trainer.json").read_text())
 
 
-def parameter_groups(train_model: TrainModel, weight_decay: float, base_lr: float = 0.0, bc4_lr_mult: float = 1.0) -> list[dict]:
-    """Matrices carry weight decay; vectors, norms, BC-4 controller biases, and BC-8 shared cavity/depth params none."""
+def _bc10_param_kind(name: str) -> str:
+    """Classify parameter into 'wy', 'cavity', 'read', or 'backbone' for BC-10."""
+    if name.endswith(".bc10_cavity.W_y"):
+        return "wy"
+    if name.endswith((".bc10_cavity.b_base", ".bc10_cavity.b_blk", ".bc10_cavity.b_step", ".bc10_cavity.W_geo", ".bc10_cavity.A_slot")):
+        return "cavity"
+    if name.endswith((".bc10_cavity.p_coda", ".bc10_cavity.p_wrap", ".bc10_attn_p", ".bc10_mlp_p")):
+        return "read"
+    return "backbone"
+
+
+def parameter_groups(
+    train_model: TrainModel,
+    weight_decay: float,
+    base_lr: float = 0.0,
+    bc4_lr_mult: float = 1.0,
+    clean_butterfly_cavity_lr: float = 0.0,
+    clean_butterfly_read_lr: float = 0.0,
+) -> list[dict]:
+    """Matrices carry weight decay; vectors, norms, BC-5/7/8/9 biases, and BC-10 routing params none.
+
+    For BC-10 (`clean_butterfly_cavity_lr > 0` or `clean_butterfly_read_lr > 0`):
+      - Backbone matrices:  lr = base_lr, wd = weight_decay
+      - Backbone 1D + W_y:  lr = base_lr, wd = 0.0
+      - cavity_scalars:     lr = clean_butterfly_cavity_lr (4.0e-4), wd = 0.0
+      - read_logits:        lr = clean_butterfly_read_lr   (4.0e-3), wd = 0.0
+    """
     named = [(n, p) for n, p in train_model.named_parameters() if p.requires_grad]
+    if clean_butterfly_cavity_lr > 0.0 or clean_butterfly_read_lr > 0.0:
+        decay, nodecay, cavity_s, read_l = [], [], [], []
+        for n, p in named:
+            kind = _bc10_param_kind(n)
+            if kind == "cavity":
+                cavity_s.append(p)
+            elif kind == "read":
+                read_l.append(p)
+            elif kind == "wy" or p.ndim < 2:
+                nodecay.append(p)
+            else:
+                decay.append(p)
+        groups = [
+            {"params": decay, "weight_decay": weight_decay, "lr": base_lr},
+            {"params": nodecay, "weight_decay": 0.0, "lr": base_lr},
+        ]
+        if cavity_s:
+            groups.append({"params": cavity_s, "weight_decay": 0.0, "lr": float(clean_butterfly_cavity_lr)})
+        if read_l:
+            groups.append({"params": read_l, "weight_decay": 0.0, "lr": float(clean_butterfly_read_lr)})
+        return groups
     is_bc8_nodecay = lambda n: any(k in n for k in ("bc80_cavity", "bc8_b_layer", "bc8_g_layer", "bc9_"))
     if bc4_lr_mult == 1.0:
         decay = [p for n, p in named if p.ndim >= 2 and not n.endswith(".b_ctrl") and not is_bc8_nodecay(n)]
@@ -170,6 +216,16 @@ def main() -> None:
         for _bi, _blk in enumerate(model.model.bc70_pure_blocks):
             if _blk.b_ctrl[:, 8:12].abs().max().item() < 0.5 and _blk.W_ctrl.abs().max().item() == 0.0:
                 _blk.reset_parameters()
+    if hasattr(model.model, "bc10_cavity"):
+        _cav = model.model.bc10_cavity
+        _nt, _ns = _cav.n_theta, _cav.slots
+        assert torch.isfinite(_cav.b_base).all() and torch.isfinite(_cav.p_coda).all(), "BC-10 cavity non-finite!"
+        if _cav.geo_gate:
+            assert torch.isfinite(_cav.W_geo).all(), "BC-10 cavity W_geo non-finite!"
+        if _cav.shared_bank_gate:
+            assert torch.isfinite(_cav.A_slot).all(), "BC-10 cavity A_slot non-finite!"
+        if _cav.b_base[_nt + _ns : _nt + 2 * _ns].abs().max().item() < 0.5 and _cav.b_blk.abs().max().item() == 0.0:
+            _cav.reset_parameters()
     if hasattr(model.model, "bc80_cavity"):
         _blk = model.model.bc80_cavity
         if _blk.b_ctrl[:, 8:12].abs().max().item() < 0.5 and _blk.W_ctrl.abs().max().item() == 0.0:
@@ -219,6 +275,7 @@ def main() -> None:
         for start in range(0, len(samples) // step_samples * step_samples, step_samples)
     ][: training.get("max_steps")]
     total = len(schedule)
+    stop_at = min(int(training.get("stop_at_step") or total), total)
     # What must match for a resumed run to read the same micro-batches in the same order.
     alignment = {
         "world": world,
@@ -236,8 +293,26 @@ def main() -> None:
     # -----------------------------------------------------------------------
     # 4. The optimizer and the learning-rate schedule.
     # -----------------------------------------------------------------------
+    is_bc10 = getattr(model.config, "residual_mode", "") == "clean_butterfly_res"
+    bc10_cavity_lr = (
+        float(training.get("clean_butterfly_cavity_lr", getattr(model.config, "clean_butterfly_cavity_lr", 4.0e-4)))
+        if is_bc10
+        else 0.0
+    )
+    bc10_read_lr = (
+        float(training.get("clean_butterfly_read_lr", getattr(model.config, "clean_butterfly_read_lr", 4.0e-3)))
+        if is_bc10
+        else 0.0
+    )
     optimizer = torch.optim.AdamW(
-        parameter_groups(train_model, training["weight_decay"], training["learning_rate"], float(training.get("bc4_lr_mult", 1.0))),
+        parameter_groups(
+            train_model,
+            training["weight_decay"],
+            training["learning_rate"],
+            float(training.get("bc4_lr_mult", 1.0)),
+            clean_butterfly_cavity_lr=bc10_cavity_lr,
+            clean_butterfly_read_lr=bc10_read_lr,
+        ),
         lr=training["learning_rate"],
         betas=(training["adam_beta1"], training["adam_beta2"]),
     )
@@ -297,7 +372,14 @@ def main() -> None:
             print(f"[ELASTIC] lockstep depths={elastic_depths} weights={[round(w, 4) for w in elastic_weights]}", flush=True)
     elastic_rng = random.Random(int(training["seed"]) + 9973)
 
-    for epoch, start in schedule[step:]:
+    if rank == 0:
+        print(
+            f"[TRAIN] run={training['run_name']} world={world} bs={batch_size} accum={accumulation} "
+            f"eff_samples={world * step_samples} lr_horizon={total} warmup={math.ceil(training['warmup_ratio'] * total)} "
+            f"stop_at={stop_at} start_step={step}",
+            flush=True,
+        )
+    for epoch, start in schedule[step:stop_at]:
 
         # -----------------------------------------------------------------------
         # 7. One training step: forward and backward over its micro-batches.
@@ -395,6 +477,18 @@ def main() -> None:
                     _g = _p.grad.to_local() if isinstance(_p.grad, DTensor) else _p.grad
                     if _g.numel() > 0:
                         _g.div_(math.sqrt(float(model.config.hidden_size)) * max(_eff_steps - 1.0, 1.0))
+        bc10_gnorms: dict[str, float] = {}
+        if is_bc10:
+            _by_kind: dict[str, list[torch.Tensor]] = {"backbone": [], "cavity": [], "read": [], "wy": []}
+            for _pname, _p in train_model.named_parameters():
+                if _p.grad is not None:
+                    _by_kind[_bc10_param_kind(_pname)].append(_p.grad)
+            for _kind, _grads in _by_kind.items():
+                if _grads:
+                    _gn = torch.nn.utils.get_total_norm(_grads)
+                    if isinstance(_gn, DTensor):
+                        _gn = _gn.full_tensor()
+                    bc10_gnorms[f"gnorm_{_kind}"] = float(_gn.item())
         grad_norm = torch.nn.utils.clip_grad_norm_(train_model.parameters(), training["max_grad_norm"])
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
@@ -424,13 +518,19 @@ def main() -> None:
         if bc8_tel:
             for _tk, _tv in bc8_tel.items():
                 metrics[f"train/{_tk}"] = _tv
+        bc10_tel = getattr(model.model, "_last_bc10_telemetry", None)
+        if bc10_tel:
+            for _tk, _tv in bc10_tel.items():
+                metrics[f"train/{_tk}"] = _tv
+        for _gk, _gv in bc10_gnorms.items():
+            metrics[f"train/{_gk}"] = _gv
 
         # -----------------------------------------------------------------------
         # 10. Every save_steps: write the full model, then the sharded optimizer and trainer state.
         # -----------------------------------------------------------------------
         if elastic_depths:
             model.model._active_steps = None
-        if step % training["save_steps"] == 0 or step == total:
+        if step % training["save_steps"] == 0 or step == stop_at or step == total:
             # A float32 copy on every rank's GPU; rank 0 writes it in bfloat16 with the tokenizer.
             state = train_model.state_dict()
             if distributed:

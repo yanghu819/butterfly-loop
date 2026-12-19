@@ -1,68 +1,127 @@
 # ButterflyRes (`butterfly-loop`)
 
-**Constant-State $\mathrm{SO}(4)$ Butterfly Cavity Replacing Block AttnRes in Looped Transformers (`BC-8.2` & `BC-9.0`)**
+**Constant-State $\mathrm{SO}(4)$ Butterfly Cavity Replacing Block AttnRes in Looped Transformers (`BC-8.2`, `BC-9.0`, and `CleanButterflyRes BC-10`)**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Checkpoints](https://img.shields.io/badge/ModelScope-torushy%2Fbutterfly--loop-624aff.svg)](https://modelscope.cn/models/torushy/butterfly-loop)
+
+<p align="center">
+  <img src="figures/butterfly_loop_master_20261219.png" alt="ButterflyRes vs Official LoopRes 4-Panel Master Results" width="100%"/>
+</p>
 
 ---
 
 ## Core Idea
 
-Looped Transformers repeat a shared core of $K$ decoder layers $L$ times to scale test-time reasoning depth without adding backbone parameters. Standard **LoopRes** uses **Block AttnRes**, which stores a growing history of inter-block hidden states and step-indexed routing keys across loop steps (`+686,080` extra parameters on Qwen3-4B at $L=3$).
+Looped Transformers repeat a shared core of decoder layers $L$ times to scale test-time reasoning depth without adding backbone parameters. Standard **LoopRes** (`arXiv:2611.31094`) uses **Block AttnRes**, which stores a growing history of inter-block hidden states and step-indexed routing keys across loop steps (`+686,080` extra parameters on Qwen3-4B at $L=3$, and crashes natively if evaluated at $L > L_{\text{train}}$ without checkpoint key expansion).
 
-**ButterflyRes (`BC-8.2` / `BC-9.0`)** replaces Block AttnRes with a **constant-state 4-slot contractive $\mathrm{SO}(4)$ Butterfly Cavity** paired with a zero-intrusion **Cosine Atom Sublayer Readout**:
+**ButterflyRes (`BC-8.2` / `BC-9.0`)** and its next-generation minimal successor **`CleanButterflyRes (BC-10)`** replace Block AttnRes completely with a **constant-state 4-slot contractive $\mathrm{SO}(4)$ Butterfly Cavity** paired with a zero-intrusion **Cosine-Softmax Pre-Norm Readout**:
 
-- **Constant 4-Slot Memory ($O(1)$ depth state)**: A single shared $\mathrm{SO}(4)$ Cayley/Givens-butterfly cavity evolves $M \in \mathbb{R}^{4 \times D}$ across macro-blocks and loop steps via bounded damping $\gamma \in (0, 1)$ and orthogonal rotation, preventing norm drift at arbitrary depth $L \in \{1, 3, 5, 9, \dots\}$.
-- **$0.51\times$ Extra Parameters**: On Qwen3-4B ($D=2560$, 18 core layers, $L=3$), `BC-8.2` uses **`+350,885`** extra parameters and `BC-9.0` uses **`+351,421`** — **51.1% / 51.2%** of Official LoopRes (`+686,080`). On Qwen3-1.7B, `BC-9.0` uses **`+264,749`** (`61.0%` of Official `+434,176`).
-- **Zero Attention QKV Intrusion**: Readout operates strictly at pre-norm sublayer inputs via a 6-way softmax over the current residual, prelude $h_0$, and the 4 cavity slots — leaving attention projections, RoPE, and KV layouts completely untouched.
-- **Native Elastic Depth**: Because cavity dynamics and step-phase modulation ($\phi_t = t / (L - 1)$) are continuous functions of depth rather than step-indexed tables, checkpoints run cleanly at arbitrary test-time loop depth $L$.
-- **Orthogonal to Self-Live (`share_last` $1\times$ KV)**: Works identically under both official `per_step` KV and constant $1\times$ `share_last` Self-Live KV (`36` KV layers on 4B / `28` on 1.7B for all $L \ge 1$) with exact two-stage prefill and in-place decode overwrite.
+- **Constant 4-Slot Depth State ($O(1)$)**: A shared $\mathrm{SO}(4)$ Givens-butterfly cavity evolves $M \in \mathbb{R}^{4 \times D}$ across macro-blocks and loop steps via bounded damping $\gamma \in (0, 1)$, orthogonal $\mathrm{SO}(4)$ rotation, and $p=0.5$ SqrtNorm residual writes — preventing norm drift across arbitrary depth $L \in \{2, 3, 4, 5, \dots\}$.
+- **Phase-Dealiased Quarter-Turn Clock (`BC-9.0` & `BC-10`)**: Initializing cavity rotation at $\theta_0 = \frac{\pi}{2 B L}$ (`pi/54` on 4B, `pi/42` on 1.7B) with a continuous zero-mean quadratic step-phase basis $\psi_1(t) = \phi_t - \frac{1}{2},\; \psi_2(t) = (\phi_t - \frac{1}{2})^2 - \frac{1}{6}$ ($\phi_t = \frac{t}{L-1}$) eliminates loop-step aliasing while remaining natively continuous in $L$.
+- **Zero Attention QKV Intrusion & Native Elastic Depth**: Readout operates strictly at pre-norm sublayer inputs via a 6-way softmax over $[h, h_0, M_0, M_1, M_2, M_3]$, leaving attention projections, RoPE, and KV layouts untouched. Checkpoints extrapolate zero-shot to $L \in \{2, 3, 4, 5\}$ with **zero weight edits**.
+- **Orthogonal to Self-Live (`share_last` KV Compression)**: Works identically under both official `per_step` KV (`72L` on 4B / `56L` on 1.7B) and `share_last` Self-Live KV (`36L` on 4B / `28L` on 1.7B — **`1×` vs `2×` total KV cache / `1×` vs `3×` looped-core KV** across all $L \ge 1$).
+- **Minimalist `CleanButterflyRes (BC-10)` + 1-Kernel Fused Triton**: Stripping historical key/projection bloat cuts extra parameters **`12.9×–673×`** (`+819` to `+33,667` on 1.7B; `+1,019` to `+42,059` on 4B) and achieves **`99.59%` of Official LoopRes decode speed** (`8.788 ms/step` vs `8.753 ms/step`, `+36 µs/step`) via a single fused Triton cavity+bank kernel.
 
-| Architecture (`Qwen3-4B-Base`, `loop_layers=[9, 27]`, $L=3$) | Extra Params | Ratio vs Official | Depth State | Native Elastic $L$ | KV Cache (`per_step` / `share_last`) |
+### Exact Architecture & Safetensors Parameter Comparison
+
+*(Exact `total_params - base_params` verified directly from BF16 safetensors: `Qwen3-4B-Base = 4,022,468,096`, `Qwen3-1.7B-Base = 1,720,574,976`.)*
+
+| Architecture (`L=3`, middle 50% core looped) | 4B Extra Params (`ratio`) | 1.7B Extra Params (`ratio`) | Depth State | Native Elastic $L$ | Total KV (`per_step` / `share_last`) |
 | --- | ---: | ---: | --- | :---: | --- |
-| **Official LoopRes** (Block AttnRes) | `+686,080` | `1.00×` | Growing block history | Requires key expansion | `72L` / `36L` |
-| **ButterflyRes `BC-8.2`** (Macro-Shared1 + Cosine Atom + $\sqrt{D}$ DepthBias) | `+350,885` | **`0.51×`** | Constant 4-slot $\mathrm{SO}(4)$ | Yes | `72L` / `36L` |
-| **ButterflyRes `BC-9.0`** (`BC-8.2` + Phase-Dealiased $\theta_0$ + Step-Phase $\phi_t$) | `+351,421` | **`0.51×`** | Constant 4-slot $\mathrm{SO}(4)$ | Yes | `72L` / `36L` |
+| **Official LoopRes** (Block AttnRes) | `+686,080` (`1.00×`) | `+434,176` (`1.00×`) | Growing block history | No (key clone needed) | `72L` / `36L` (4B) · `56L` / `28L` (1.7B) |
+| **ButterflyRes `BC-8.2`** (Macro-Shared1 + Cosine Atom) | `+368,805` (`0.54×`) | `+278,661` (`0.64×`) | Constant 4-slot $\mathrm{SO}(4)$ | **Yes (0 edits)** | `72L` / `36L` (4B) · `56L` / `28L` (1.7B) |
+| **ButterflyRes `BC-9.0`** (`BC-8.2` + Phase-Dealiased $\theta_0, \phi_t$) | `+369,341` (`0.54×`) | `+279,085` (`0.64×`) | Constant 4-slot $\mathrm{SO}(4)$ | **Yes (0 edits)** | `72L` / `36L` (4B) · `56L` / `28L` (1.7B) |
+| **CleanButterflyRes `BC-10H`** (Shared-Bank $[y, M] + \cos(y, M)$) | **`+42,059`** (`0.06×`, **16.3× smaller**) | **`+33,667`** (`0.08×`, **12.9× smaller**) | Constant 4-slot $\mathrm{SO}(4)$ | **Yes (0 edits)** | `72L` / `36L` (4B) · `56L` / `28L` (1.7B) |
+| **CleanButterflyRes `BC-10E`** (Zero-$H$ GEMM Geo-$\mathrm{SO}(4)$) | **`+1,019`** (`0.0015×`, **673× smaller**) | **`+819`** (`0.0019×`, **530× smaller**) | Constant 4-slot $\mathrm{SO}(4)$ | **Yes (0 edits)** | `72L` / `36L` (4B) · `56L` / `28L` (1.7B) |
 
 ---
 
-## Headline Verified Results: 4B `BC-8.2` vs Official LoopRes (`ckpt-2000`)
+## 1. Headline Verified Results: Qwen3-4B `ckpt-2000` Paired 5-Math (`N = 2,774`)
 
-Identical base model (`Qwen3-4B-Base`), identical data order (`seed=42`, `Qwen3-235B-A22B-16k`, global batch 16 $\times$ 16K), identical `per_step` $L=3$ KV, and **paired trajectory-for-trajectory 32K Mini-SGLang evaluation** (`N = 2,774` trajectories across `1,274` unique problems; exact `math_verify` grader with `0` discrepancies on independent audit — see [results/bc82_vs_official_4b_ckpt2000_5math.json](results/bc82_vs_official_4b_ckpt2000_5math.json)).
+Strict 1:1 Apple-to-Apple Pure-SFT (identical `Qwen3-4B-Base`, identical `Qwen3-235B-A22B-16k` data stream with `seed=42`, `262,144 tok/step`, **zero RL**, `bc9_wrap_carry=False`, `128/128` CUDA-graph HF↔Mini-SGLang parity verified on every checkpoint) evaluated paired trajectory-for-trajectory at 32K (`T=0.6, p=0.95, k=20`, `N = 2,774` trajectories across `1,274` unique problems; independent `math_verify` audit with **`0` grader discrepancies** — see [results/bc90_vs_bc82_vs_off_4b_ckpt2000_5math_paired_audit.json](results/bc90_vs_bc82_vs_off_4b_ckpt2000_5math_paired_audit.json) and [results/bc90_4b_sl_3way_ckpt2000_5math_paired_audit.json](results/bc90_4b_sl_3way_ckpt2000_5math_paired_audit.json)).
 
-| Benchmark (32K, `T=0.6, p=0.95, k=20`) | Samples | Official 4B (Official / Strict) | **BC-8.2 4B (Official / Strict)** | **$\Delta$ Strict** | **$\Delta$ Unclosed `</think>`** |
-| --- | ---: | :---: | :---: | :---: | :---: |
-| **AIME 25** (30 $\times$ 16) | 480 | 25.21 / 21.04 | **32.29 / 27.29** | **+6.25 pp** | **-10.00 pp** |
-| **AIME 26** (30 $\times$ 16) | 480 | 24.17 / 20.21 | **28.12 / 25.21** | **+5.00 pp** | **-5.83 pp** |
-| **AMC 23** (40 $\times$ 16) | 640 | 64.53 / 56.41 | **69.22 / 63.59** | **+7.19 pp** | **-6.56 pp** |
-| **OlympiadBench** (674 $\times$ 1) | 674 | 56.08 / 48.07 | 54.90 / **49.70** | **+1.63 pp** | -0.45 pp |
-| **MATH-500** (500 $\times$ 1) | 500 | 82.00 / 75.80 | **85.00 / 81.40** | **+5.60 pp** | **-5.60 pp** |
-| **5-Bench Macro Average** | **2,774** | 50.40 / 44.31 | **53.91 / 49.44** | **+5.13 pp** | **-5.69 pp** |
+| Benchmark (32K) | Samples | Official 4B PS (`72L 2×KV`) | **BC-9.0 4B SL (`36L 1×KV`, 0 pre!)** | **BC-8.2 4B PS (`72L 2×KV`)** | **BC-9.0 4B PS (`72L 2×KV`)** | **$\Delta$ Strict (`BC-9.0 PS` vs Off)** |
+| --- | ---: | :---: | :---: | :---: | :---: | :---: |
+| **AIME 25** (30 $\times$ 16) | 480 | 25.21 / 21.04 | **30.21 / 26.46** | **32.29 / 27.29** | **31.67 / 29.38** | **+8.34 pp** |
+| **AIME 26** (30 $\times$ 16) | 480 | 24.17 / 20.21 | **26.04 / 22.71** | **28.12 / 25.21** | **27.71 / 26.04** | **+5.83 pp** |
+| **AMC 23** (40 $\times$ 16) | 640 | 64.53 / 56.41 | **67.81 / 61.72** | **69.22 / 63.59** | **72.34 / 65.31** | **+8.90 pp** |
+| **OlympiadBench** (674 $\times$ 1) | 674 | 56.08 / 48.07 | **56.68 / 51.48** | 54.90 / **49.70** | **59.50 / 54.75** | **+6.68 pp** |
+| **MATH-500** (500 $\times$ 1) | 500 | 82.00 / 75.80 | **84.00 / 79.40** | **85.00 / 81.40** | **86.60 / 83.40** | **+7.60 pp** |
+| **5-Bench Macro (Off / Strict)** | **2,774** | 50.40 / 44.31 | **52.95 / 48.35** | **53.91 / 49.44** | **55.56 / 51.78** | **+7.47 pp (`6.84σ`)** |
+| **Doc-Weighted (Off / Strict)** | **1,274** | 65.04 / 57.92 | **66.41 / 61.49** | **66.00 / 61.47** | **69.14 / 65.05** | **+7.13 pp (`5.73σ`)** |
+| **4×B300 Wall / tok/s / Preempts** | — | 15,660s / 3,531 / 362 | **14,006s / 3,601 / 0** | 13,977s / 3,594 / 270 | **13,140s / 3,684 / 122** | **−16.1% wall / −66.3% pre** |
 
-### Statistical Significance & Serving Efficiency (4B Paired Audit, `N = 2,774`)
+### Statistical Significance & Mechanistic Breakdown (`BC-9.0 > BC-8.2 > Official`)
 
-- **Strict post-`</think>` Macro Pass@1**: **`+5.13 pp`** (paired cluster bootstrap 95% CI `[+3.21, +7.18]`, **`z = +5.07`**, **`p = 4.01e-7`**; matched-trajectory McNemar `360` vs `221`, `z = +5.73`, `p = 1.03e-8`).
-- **Official Macro Pass@1**: **`+3.51 pp`** (95% CI `[+1.84, +5.20]`, **`z = +4.10`**, **`p = 4.16e-5`**).
-- **Thought Closing & Repetition Loops**: Unclosed `</think>` drops **`-5.37 pp`** pooled (`38.82% -> 33.45%`, McNemar `p = 1.89e-7`), and early `<4K` repetition loops drop by **`-101` trajectories** (`568 -> 467`, McNemar `p = 1.77e-4`).
-- **Faster End-to-End Serving**: **`+1.8%` aggregate throughput** (`3,593.7` vs `3,530.9` tok/s on 4 GPUs), **`-25.4%` KV preemptions** (`270` vs `362`), and **`-28.0 min` wall-clock** (`13,977 s` vs `15,660 s`).
+- **BC-9.0 4B PS vs Official 4B PS (5/5 benchmarks won at $p < 0.05$ on both Official & Strict)**:
+  - **Strict Macro Pass@1**: **`+7.47 pp`** (50K doc-cluster bootstrap 95% CI `[+5.36, +9.64]`, **`z = +6.84`**, **`p = 7.94e-12`**); **Official Macro**: **`+5.17 pp`** (95% CI `[+3.41, +6.95]`, **`z = +5.74`**, **`p = 9.49e-9`**).
+  - **Doc-Weighted**: **`+7.13 pp` Strict** (`z = +5.73, p = 1.02e-8`) / **`+4.09 pp` Official** (`z = +3.55, p = 3.80e-4`).
+  - **Thought Closing & Repetition Suppression**: 5-bench Macro unclosed `</think>` drops **`-10.77 pp`** (`39.48% -> 28.71%`, **`z = 8.99, p = 2.45e-19`**; pooled `38.82% -> 28.41%`), average generation shortens by **`-2,424` tokens** (`z = -9.67, p = 4.24e-22`), and early `<4K` repetition loops drop **`-152` trajectories (`-26.8%`**, `568 -> 416`, `p = 3.2e-9`).
+- **BC-9.0 4B PS vs BC-8.2 4B PS (Causal Proof of Phase-Dealiased $\theta_0$ + Step-Phase $\phi_t$, `+536` params)**:
+  - **Strict Macro**: **`+2.34 pp`** (`p = 0.0126`); **Official Macro**: **`+1.66 pp`** (`p = 0.0384`); **Doc-Weighted**: **`+3.58 pp` Strict** (`p = 0.0019`) / **`+3.13 pp` Official** (`p = 0.0043`), completely repairing BC-8.2's OlympiadBench dip (`54.90 -> 59.50%` Official, `49.70 -> 54.75%` Strict).
+- **BC-9.0 4B SL (`36L 1×KV`) Beats `2×KV (72L)` Official 4B PS Across All 5/5 Benchmarks**:
+  - At **half the total KV cache** (`1×` vs `3×` looped-core KV) and **`0` vs `362` KV preemptions**, `BC-9.0 4B SL` beats `Official 4B PS` by **`+4.05 pp` Strict Macro** (`z = 3.81, p = 1.37e-4`), **`+2.55 pp` Official Macro** (`p = 0.0068`), and **`+3.57 pp` Strict Doc-Weighted** (`p = 0.0055`), while finishing **`-27.6 min` faster**.
+- **Honest Mechanistic Finding (3-Way Jointly-Closed Common Cohort, `n = 1,215`)**:
+  - Restricted to trajectories where all three models (`BC-9.0 PS`, `BC-8.2 PS`, `Official PS`) close `</think>`, accuracy is statistically identical: **`85.35%` (`BC-9.0`) vs `85.76%` (`BC-8.2`) vs `85.35%` (`Official`)** (`p = 1.000`). Nearly 100% of ButterflyRes's massive Pass@1 gain comes from suppressing early `<4K` degeneration loops and cleanly terminating reasoning chains — with zero loss in intrinsic conditional reasoning quality.
 
-*(For reference, full 12K-step 4B **Self-Live `1×KV`** (`36` KV layers, `0` preemptions) reaches `66.69%` Official / `64.48%` Strict Macro Pass@1 — see [results/official_selflive_4b_12k_5math.json](results/official_selflive_4b_12k_5math.json).)*
+*(For reference, our 12K-step 4B Self-Live `1×KV` reference reaches `66.69%` Official / `64.48%` Strict Macro Pass@1 — see [results/official_selflive_4b_12k_5math.json](results/official_selflive_4b_12k_5math.json).)*
 
 ---
 
-## Mechanistic Insights: From `BC-7.0` to Phase-Dealiased `BC-9.0` & Fused Inference
+## 2. Qwen3-1.7B `ckpt-2000` Paired 5-Math & Honest `wrap_carry` Ablation (`N = 2,774`)
 
-1. **Honest `BC-7.0` 1.7B Closing-Rate Diagnosis (`2k -> 4k`)**:
-   - In our earlier `BC-7.0` 1.7B paired audit ([results/bc70_vs_official_1.7b_ckpt4000_5math.json](results/bc70_vs_official_1.7b_ckpt4000_5math.json)), `BC-7.0` trailed Official in closing rate at `ckpt-2000` (`-3.68 pp`, `p = 2.9e-5`) even though conditional accuracy among closed chains was higher (`+6.30 pp`). By `ckpt-4000`, the closing-rate gap shrank in half to non-significant (`-1.80 pp`, `p = 0.089`) and `BC-7.0` overtook Official (`+0.93 pp` Official / `+0.19 pp` Strict, with `+3.45 pp` conditional accuracy).
-   - **Root cause (Phase Aliasing & Step Blindness)**: Initializing cavity rotation at $\theta_0 = \pi/8$ caused the cavity phase to wrap multiple times across $B \cdot L$ blocks, aliasing loop steps $t = 0, 1, 2$ and forcing the model to learn step differentiation slowly through data.
-2. **`BC-9.0` Phase-Dealiased Cavity + Continuous Step-Phase Basis**:
-   - **Phase-dealiased initialization**: $\theta_0 = \frac{\pi}{2 \cdot B \cdot L}$ (`pi/54` for 4B $B=9, L=3$; `pi/42` for 1.7B $B=7, L=3$), placing the entire $L$-step trajectory inside a single alias-free quarter-turn $[0, \pi/2]$.
-   - **Continuous zero-mean quadratic step-phase basis**: $\psi_1(t) = \phi_t - \frac{1}{2}$, $\psi_2(t) = (\phi_t - \frac{1}{2})^2 - \frac{1}{6}$ where $\phi_t = \frac{t}{L - 1} \in [0, 1]$, adding only `+536` parameters on 4B (`+424` on 1.7B) while preserving native elastic depth for arbitrary $L$.
-   - **4B `@1000` Training Dynamics**: Against `BC-8.2 4B` on identical batches, `BC-9.0 4B` achieves a paired CE reduction of **`-0.00169` (`t = -31.5`)** (reaching **`-0.00208`, `t = -32.2`** over steps 801–1000) while sharply reducing gradient clipping (`~0.5×–0.65×` clip rate).
-3. **P0 + P1 Pre-Folded Fused Mini-SGLang Inference**:
-   - At load time (`after_load()`), per-layer readout projections $K_{\text{slots}} p$, step-phase biases, and depth biases are pre-folded once into compact per-step tensors, and cavity transitions execute via fused Triton kernels (`bc50_fused_step_infer_bank`, `bc80_cos_sm6_prefolded`).
-   - Result: **12.34 ms/step** decode latency on 4B = **`97.4%` of Official LoopRes 4B speed**, while delivering higher real-world batch throughput (`+1.8%` tok/s) due to shorter, cleaner reasoning chains and `-25.4%` fewer KV preemptions.
+Evaluated under the exact same paired 32K 5-Math harness ([results/bc90_1.7b_sl_ckpt2000_5math_paired_audit.json](results/bc90_1.7b_sl_ckpt2000_5math_paired_audit.json), [results/bc90_1.7b_ps_ckpt2000_5math_paired_audit.json](results/bc90_1.7b_ps_ckpt2000_5math_paired_audit.json)):
+
+| 1.7B `ckpt-2000` Model (`N = 2,774`) | KV | `wrap_carry` | Macro (Off / Strict) | Doc-Wt (Off / Strict) | Preempts / Wall | Key Verdict |
+| --- | :---: | :---: | :---: | :---: | :---: | --- |
+| **Official 1.7B PS** | `56L (2×)` | — | 27.29 / 20.67 | 38.97 / 30.30 | 466 / 16,015s | Baseline (`2×KV`) |
+| **Official 1.7B SL** | `28L (1×)` | — | 23.59 / 17.45 | 34.39 / 25.82 | 0 / 17,124s | **Collapses −3.70 pp (`5σ`) under `1×KV`** |
+| **BC-9.0 1.7B SL** | `28L (1×)` | `False` | **26.73 / 20.22** | **39.73 / 30.78** | **0 / 16,338s** | **+3.14 pp Macro (`p=7.4e-5`), +5.34 pp DocWt (`4.4σ`) vs Off SL; beats `2×KV` Off PS DocWt!** |
+| *BC-9.0 1.7B PS (ablation)* | `56L (2×)` | **`True`** | *25.19 / 17.87* | *36.62 / 27.49* | *531 / 17,472s* | **Honest negative ablation (−2.10/−2.80 pp, +127 `<4K` loops): `bc9_wrap_carry=False` is mandatory!** |
+
+---
+
+## 3. 4B Zero-Shot Elastic Depth Extrapolation (`L = 2, 3, 4, 5`, Trained ONLY at `L = 3`)
+
+Evaluated on `MATH-500 rows[:100]` (`32K`, `T=0.6`, [results/elastic_depth_4b_L2345_results.json](results/elastic_depth_4b_L2345_results.json)). Official LoopRes **crashes natively** at $L > 3$ (`AssertionError` / 76 missing step-key tensors) and must clone keys via `scripts/expand_loop_depth.py`; every ButterflyRes checkpoint runs at **all $L \in \{2, 3, 4, 5\}$ with zero weight edits**:
+
+| 4B `ckpt-2000` Model | `L = 2` (0.67×) | `L = 3` (Trained) | `L = 4` (1.33×) | `L = 5` (1.67×) | KV Layers (`L=2..5`) |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **Official 4B PS** *(cloned keys for $L>3$)* | 37.0 / 32.0% (`1877s`) | 86.0 / 83.0% (`778s`) | 83.0 / 75.0% (`1263s`) | 77.0 / 66.0% (`1945s`) | `72L / 72L / 90L / 108L` |
+| **BC-8.2 4B PS** *(native 0-edit)* | **83.0 / 77.0%** (`794s`) | **89.0 / 84.0%** (`670s`) | **88.0 / 84.0%** (`907s`) | **91.0 / 89.0%** (`970s`, **2.01× faster**) | `54L / 72L / 90L / 108L` |
+| **BC-9.0 4B PS** *(native 0-edit)* | 80.0 / 68.0% (`867s`) | **90.0 / 87.0%** (`725s`) | **86.0 / 84.0%** (`821s`) | **87.0 / 85.0%** (`1140s`) | `54L / 72L / 90L / 108L` |
+| **BC-9.0 4B SL** *(native 0-edit, **constant `36L` KV**)* | **86.0 / 82.0%** (`661s`, **+50 pp Str!**) | **89.0 / 83.0%** (`813s`) | **88.0 / 82.0%** (`922s`) | **85.0 / 84.0%** (`1213s`, **3× less KV**) | **`36L / 36L / 36L / 36L`** |
+
+---
+
+## 4. 100% Unconfounded Matched-2k 4B Serving Pareto (KV-Capacity-Emulated B300)
+
+All 4 checkpoints strictly matched at `ckpt-2000` on identical `MATH-500` subsets (`max_running_req=48`, `32K`, `naive` cache, single exclusive B300 GPU with HBM KV-capacity cap emulating `80 GiB` and `24 GiB` KV budgets — see [results/serving_4b_matched2k_unconfounded.json](results/serving_4b_matched2k_unconfounded.json)):
+
+| KV-Cap Tier | 4B `ckpt-2000` Model | KV Layers (`pool`) | Preempts | Wall (s) | Throughput (`tok/s`) | Official / Strict | **Strict Correct / Min** |
+| --- | --- | :---: | ---: | ---: | ---: | :---: | ---: |
+| **80 GiB (`N=150`)** | Official 4B PS | `72L` (`253k`) | 18 | 1,632.7 | 868.3 | 84.00 / 78.67% | 4.34 |
+| **80 GiB (`N=150`)** | Official 4B SL (`1×KV`) | `36L` (`506k`) | 18 | 1,562.6 | 965.9 | 84.00 / 76.00% | 4.38 |
+| **80 GiB (`N=150`)** | **BC-9.0 4B PS** | `72L` (`253k`) | 9 | 1,215.9 | 956.0 | **89.33 / 85.33%** | **6.32 (`+45.6%`)** |
+| **80 GiB (`N=150`)** | **BC-9.0 4B SL (`1×KV`)** | **`36L` (`506k`)** | **4** | **1,171.2** | **1,061.9 (`+22.3%`)** | 86.00 / 83.33% | **6.40 (`+47.5%`)** |
+| **24 GiB (`N=80`)** | Official 4B PS | `72L` (`50k`) | 20 | 1,396.8 | 423.3 | 88.75 / 87.50% | 3.01 |
+| **24 GiB (`N=80`)** | Official 4B SL (`1×KV`) | `36L` (`101k`) | 28 | 1,438.5 | 586.2 | 85.00 / 77.50% | 2.59 |
+| **24 GiB (`N=80`)** | BC-9.0 4B PS | `72L` (`50k`) | 23 | 1,551.4 | 395.2 | 88.75 / 86.25% | 2.67 |
+| **24 GiB (`N=80`)** | **BC-9.0 4B SL (`1×KV`)** | **`36L` (`101k`)** | **13** | **940.2** | **628.8 (`+48.5%`)** | **91.25 / 88.75%** | **4.53 (`+50.5%` vs Off PS / `+74.9%` vs Off SL!)** |
+
+---
+
+## 5. Next-Gen Minimalist `CleanButterflyRes (BC-10)` & 1-Kernel Fused Triton
+
+Forensics of trained `BC-9.0 @2000` weights revealed that `K_slots` and the `5H` controller projection carried massive historical redundancy and caused `√H` gradient-clip inflation. **`CleanButterflyRes` (`loopres/clean_butterfly_res.py`)** reduces the entire cavity+readout controller to one clean self-contained module with **zero `K_slots`, zero `√H` forward hacks, and zero `train.py` backward hooks** (using clean split zero-WD scalar LR groups + `theta_scale=0.25`):
+
+- **1-Kernel Fused Triton Decode (`loopres/clean_butterfly_triton_infer.py`)** — verified on 1.7B `56L` (`B=48, P=2048`, 16/16 Triton unit tests max abs err `<4.05e-6`, [results/bc10_verification_and_triton_speed.json](results/bc10_verification_and_triton_speed.json)):
+  - **Official LoopRes 1.7B**: `8.7526 ms/step` (`5,484.1 tok/s`)
+  - **`BC-10E` (`+819` params, `530×` smaller, 1-kernel fused Triton)**: **`8.7884 ms/step` (`5,461.7 tok/s`) = `99.59%` of Official speed (`+36 µs/step`!)** — `+5.48%` faster than fused `BC-8.0` (`9.2704 ms/step`); `cos_min=0.999566`, `100.0%` greedy `[31, 31, 31, 31]` (`127/128` top-1 with 1 BF16 tie-flip).
+  - **`BC-10D` (`+33,523` params, `13.0×` smaller, 1-kernel fused Triton)**: **`8.9883 ms/step` (`5,340.3 tok/s`) = `97.38%` of Official speed**, strict `PASS` parity (`128/128` top-1, `100.0%` greedy `[31, 31, 31, 31]`).
+- **Live 4B Scaling Proof (`BC-10H 4B`, `+42,059` params = `16.3×` smaller than Official 4B, [results/bc10_scaling_curves.json](results/bc10_scaling_curves.json))**:
+  - Over steps `232–281` on identical `Qwen3-4B-Base` batches (`seed=42`), **`BC-10H 4B` beats `BC-9.0 4B` by `-0.00104` CE (`90.0%` step win rate)**, crushes `Official 4B` by **`-0.01078` CE (`100.0%` win rate)**, and lowers gradient clipping (`26.0%` vs `BC-9.0 38.0%`).
 
 ---
 
@@ -71,22 +130,25 @@ Identical base model (`Qwen3-4B-Base`), identical data order (`seed=42`, `Qwen3-
 ```text
 butterfly-loop/
 ├── loopres/
-│   ├── model.py                 # LoopResConfig, LoopResModel, LoopResForCausalLM (AttnRes, Self-Live, BC-5.0/7.0/8.2/9.0)
-│   ├── butterfly_cavity_50.py   # Core SO(4) Butterfly Cavity & P0/P1 fused Triton training/inference kernels
-│   ├── butterfly_cavity_70.py   # BC-7.0 6-way softmax readout & pre-folded inference kernel
-│   ├── butterfly_cavity_80.py   # BC-8.2 / BC-9.0 Cosine Atom readout & pre-folded inference kernel
-│   ├── self_live_fa2.py         # Exact strict-past + live-diagonal varlen FlashAttention-2 (1x KV share_last)
-│   ├── kernels.py               # Official LoopRes Triton readout kernel
-│   └── data.py                  # Packed 16K SFT dataset & collator
-├── minisgl/                     # Mini-SGLang inference engine with fused ButterflyRes & Self-Live support
+│   ├── model.py                       # LoopResConfig, LoopResModel, LoopResForCausalLM (AttnRes, Self-Live, BC-5..10)
+│   ├── clean_butterfly_res.py         # Minimalist CleanButterflyRes (BC-10E / 10F / 10H) module
+│   ├── clean_butterfly_triton_infer.py# 1-kernel fused Triton decode cavity+bank op (99.59% Official speed)
+│   ├── butterfly_cavity_50.py         # Core SO(4) Butterfly Cavity & P0/P1 fused Triton kernels
+│   ├── butterfly_cavity_70.py         # BC-7.0 6-way softmax readout & pre-folded inference kernel
+│   ├── butterfly_cavity_80.py         # BC-8.2 / BC-9.0 Cosine Atom readout & pre-folded inference kernel
+│   ├── self_live_fa2.py               # Exact strict-past + live-diagonal varlen FlashAttention-2 (1x KV share_last)
+│   ├── kernels.py                     # Official LoopRes Triton readout kernel
+│   └── data.py                        # Packed 16K SFT dataset & collator
+├── minisgl/                           # Mini-SGLang inference engine with fused ButterflyRes, BC-10 & Self-Live
 ├── scripts/
-│   ├── train.py                 # FSDP2 (ZeRO-2) training with exact cavity gradient normalization
-│   ├── eval_official_minisgl.py # Multi-GPU DP Mini-SGLang 32K 5-Math evaluator & HF<->minisgl parity gate
-│   ├── expand_loop_depth.py     # Step-key depth expansion utility for Block AttnRes checkpoints
-│   └── ...                      # Data prep, serving, and benchmark utilities
-├── configs/                     # 6 clean reproducible training YAML configs + eval.yaml
-├── results/                     # Sanitized, independently verified 5-Math paired audit JSONs
-└── verify_bc82_gates.py         # FP64 autograd, zero cross-doc leakage, FSDP2 & minisgl parity smoke suite
+│   ├── train.py                       # FSDP2 (ZeRO-2) training (incl. split scalar LR groups for BC-10)
+│   ├── eval_official_minisgl.py       # Multi-GPU DP Mini-SGLang 32K 5-Math evaluator & HF<->minisgl parity gate
+│   └── expand_loop_depth.py           # Step-key depth expansion utility for Block AttnRes checkpoints
+├── configs/                           # Reproducible YAML configs for BC-8.2, BC-9.0, and BC-10E/F/H (1.7B & 4B)
+├── figures/                           # Publication-grade 4-panel master figure
+├── results/                           # Sanitized, independently audited JSON results (5-Math, Elastic, Serving, BC-10)
+├── verify_bc82_gates.py               # FP64 autograd, zero cross-doc leakage, FSDP2 & minisgl parity suite (BC-8/9)
+└── verify_bc10_gates.py               # CleanButterflyRes BC-10 unit, autograd & Triton parity verification suite
 ```
 
 ---
@@ -100,22 +162,19 @@ python -m scripts.prepare_data --source data/raw/Qwen3-235B-A22B --output data/Q
 python -m scripts.prepare_benchmarks --output data/benchmarks
 ```
 
-### 2. FSDP2 Training (`BC-8.2` or `BC-9.0`, `per_step` or `share_last 1x KV`)
-Edit `<MODEL_DIR>`, `<DATA_DIR>`, and `<OUTPUT_DIR>` in one of the configs in `configs/` (e.g., `configs/bc90_4b_L3_perstep.yaml` or `configs/bc90_4b_L3_sharelast.yaml`), then launch:
+### 2. FSDP2 Training (`BC-9.0` or `CleanButterflyRes BC-10H`, `per_step` or `share_last 1×KV`)
+Edit `<MODEL_DIR>`, `<DATA_DIR>`, and `<OUTPUT_DIR>` in one of the configs in `configs/` (e.g., `configs/bc90_4b_L3_perstep.yaml`, `configs/bc90_4b_L3_sharelast.yaml`, or `configs/bc10h_sharedbank_so4_4b_L3_perstep.yaml`), then launch:
 ```bash
 torchrun --nproc_per_node=4 -m scripts.train --config configs/bc90_4b_L3_perstep.yaml
 ```
 Resume from the latest complete checkpoint with `--resume`.
 
-### 3. Verify Numerical & Serving Parity Gate
+### 3. Verify Numerical, Triton & Serving Parity Gates
 ```bash
-# Full FP64 autograd + zero-leakage + 2-GPU FSDP2 + HF<->Mini-SGLang parity suite
-BASE_17B=<MODEL_DIR>/Qwen3-1.7B-Base \
-BASE_4B=<MODEL_DIR>/Qwen3-4B-Base \
-DATA_TRAIN=<DATA_DIR>/Qwen3-235B-A22B-16k/train \
-python verify_bc82_gates.py
+# CleanButterflyRes BC-10 verification suite
+python verify_bc10_gates.py
 
-# Or run standalone HF vs Mini-SGLang parity on any trained checkpoint
+# Standalone HF vs Mini-SGLang CUDA-graph parity on any trained checkpoint
 python -m scripts.eval_official_minisgl parity_hf --checkpoint <CKPT_DIR> --ref-pt /tmp/parity_ref.pt
 python -m scripts.eval_official_minisgl parity_minisgl --checkpoint <CKPT_DIR> --ref-pt /tmp/parity_ref.pt --out-json /tmp/parity_out.json
 ```
@@ -125,7 +184,7 @@ python -m scripts.eval_official_minisgl parity_minisgl --checkpoint <CKPT_DIR> -
 LOOPRES_BENCH_DIR=data/benchmarks \
 python -m scripts.eval_official_minisgl eval \
   --checkpoint <CKPT_DIR> \
-  --output outputs/eval_bc82_4b \
+  --output outputs/eval_bc90_4b \
   --gpus 0 1 2 3 \
   --max-new-tokens 32768 \
   --cache-type naive
@@ -133,18 +192,22 @@ python -m scripts.eval_official_minisgl eval \
 
 ---
 
-## Checkpoints (ModelScope)
+## Public Checkpoints (ModelScope)
 
-Verified BF16 weights and configs (ready for HuggingFace `LoopResForCausalLM` and fused `minisgl`) are hosted publicly on ModelScope:
+All 6 verified BF16 checkpoints (ready for HuggingFace `LoopResForCausalLM` and fused `minisgl`) are hosted publicly on ModelScope (`https://modelscope.cn/models/torushy/butterfly-loop`):
 
-- **ModelScope Repository**: [https://modelscope.cn/models/torushy/butterfly-loop](https://modelscope.cn/models/torushy/butterfly-loop)
-  - `bc82_4b_L3_perstep_ckpt2000/` (`Qwen3-4B`, `per_step`, `+350,885` params) — the verified **`+5.13 pp Strict (5.07σ)`** 4B checkpoint
-  - `bc90_1.7b_L3_perstep_ckpt2000/` (`Qwen3-1.7B`, `per_step`, phase-dealiased `BC-9.0`)
-  - `bc90_1.7b_L3_sharelast_ckpt2000/` (`Qwen3-1.7B`, `share_last 1×KV`, phase-dealiased `BC-9.0`)
+| Checkpoint Directory | Backbone | KV Mode | Extra Params | Verified Headline Result |
+| --- | --- | :---: | ---: | :---: |
+| **`bc90_4b_L3_perstep_ckpt2000/`** | Qwen3-4B | `per_step` (`72L`) | `+369,341` (`0.54×`) | **55.56% / 51.78%** 5-Math (**`+7.47 pp Str, 6.84σ`**) |
+| **`bc90_4b_L3_sharelast_ckpt2000/`** | Qwen3-4B | `share_last` (`36L 1×KV`) | `+369,341` (`0.54×`) | **52.95% / 48.35%** 5-Math (**`+4.05 pp` vs `2×KV` Off, `0` pre!**) |
+| `bc82_4b_L3_perstep_ckpt2000/` | Qwen3-4B | `per_step` (`72L`) | `+368,805` (`0.54×`) | **53.91% / 49.44%** 5-Math (`+5.13 pp Str, 5.07σ`) |
+| `bc90_1.7b_L3_sharelast_ckpt2000/` | Qwen3-1.7B | `share_last` (`28L 1×KV`) | `+279,085` (`0.64×`) | **26.73% / 20.22%** 5-Math (`+3.14 pp` vs Off SL, `0` pre!) |
+| `bc90_1.7b_L3_perstep_ckpt2000/` | Qwen3-1.7B | `per_step` (`56L`) | `+279,087` (`0.64×`) | 25.19% / 17.87% 5-Math *(negative `wrap_carry=True` ablation)* |
+| **`bc10e_1.7b_L3_perstep_ckpt1000/`** | Qwen3-1.7B | `per_step` (`56L`) | **`+819` (`530×` smaller)** | **`99.59%` Official decode speed** (`8.788 ms/step`, 1-kernel Triton) |
 
 ---
 
 ## Acknowledgements & License
 
 - Built on top of [LoopRes](https://github.com/NUS-HPC-AI-Lab/LoopRes) and [Mini-SGLang](https://github.com/sgl-project/mini-sglang) (see `minisgl/LICENSE`, MIT License).
-- Original ButterflyRes (`BC-5.0`, `BC-7.0`, `BC-8.2`, `BC-9.0`), Self-Live (`share_last`), and fused Triton kernels are released under the **Apache-2.0 License** ([LICENSE](LICENSE)).
+- Original ButterflyRes (`BC-5.0`, `BC-7.0`, `BC-8.2`, `BC-9.0`), `CleanButterflyRes` (`BC-10`), Self-Live (`share_last`), and fused Triton kernels are released under the **Apache-2.0 License** ([LICENSE](LICENSE)).
