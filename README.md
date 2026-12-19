@@ -6,7 +6,10 @@
 [![Checkpoints](https://img.shields.io/badge/ModelScope-torushy%2Fbutterfly--loop-624aff.svg)](https://modelscope.cn/models/torushy/butterfly-loop)
 
 <p align="center">
-  <img src="figures/butterfly_loop_master_20261219.png" alt="ButterflyRes vs Official LoopRes 4-Panel Master Results" width="100%"/>
+  <img src="figures/fig1_page1_teaser.png" alt="Figure 1: ButterflyRes Page-1 Teaser — Architecture, 4B 2x2 Grand Slam & Zero-Shot Elastic Depth" width="100%"/>
+</p>
+<p align="center">
+  <em><strong>Figure 1.</strong> <strong>(A)</strong> ButterflyRes replaces Block AttnRes's growing O(B·L) history and step-indexed keys with a constant 4-slot SO(4) butterfly cavity and quarter-turn phase clock (0.54× → 0.06× / 0.0015× params). <strong>(B)</strong> On Qwen3-4B Pure-SFT (zero RL), BC-9.0 wins +7.47 / +7.97 pp Strict on 5-Math and +3.28 / +3.41 pp Strict on cross-domain GPQA-Diamond, with 1×KV (36L) beating 2×KV (72L) Official LoopRes at half KV. <strong>(C)</strong> Zero-shot elastic depth L=2..5 with zero weight edits (+50 pp at L=2, +23 pp at L=5).</em>
 </p>
 
 ---
@@ -38,6 +41,10 @@ Looped Transformers repeat a shared core of decoder layers $L$ times to scale te
 ---
 
 ## 1. Headline Verified Results: Full `2×2` Qwen3-4B `ckpt-2000` Paired 5-Math (`N = 2,774`)
+
+<p align="center">
+  <img src="figures/fig2_benchmarks_and_mechanism.png" alt="Figure 2: Per-Benchmark 5-Math Sweep, Mechanistic Loop-Suppression Proof & 5-Model OOD GPQA-Diamond" width="100%"/>
+</p>
 
 Strict 1:1 Apple-to-Apple Pure-SFT (identical `Qwen3-4B-Base`, identical `Qwen3-235B-A22B-16k` data stream with `seed=42`, `262,144 tok/step`, **zero RL**, `bc9_wrap_carry=False`, CUDA-graph HF↔Mini-SGLang parity verified on every checkpoint) evaluated paired trajectory-for-trajectory at 32K (`T=0.6, p=0.95, k=20`, `N = 2,774` trajectories across `1,274` unique problems; independent `math_verify` audit with **`0/0/0` grader discrepancies** — see [results/bc90_vs_bc82_vs_off_4b_ckpt2000_5math_paired_audit.json](results/bc90_vs_bc82_vs_off_4b_ckpt2000_5math_paired_audit.json) and [results/bc90_4b_2x2_ckpt2000_5math_paired_audit.json](results/bc90_4b_2x2_ckpt2000_5math_paired_audit.json)).
 
@@ -115,6 +122,10 @@ Evaluated on `MATH-500 rows[:100]` (`32K`, `T=0.6`, [results/elastic_depth_4b_L2
 
 ## 4. 100% Unconfounded Matched-2k 4B Serving Pareto (KV-Capacity-Emulated B300)
 
+<p align="center">
+  <img src="figures/fig3_serving_and_1.7b.png" alt="Figure 3: Unconfounded Matched-2k 4B Serving Pareto & Qwen3-1.7B 2x2 / Wrap-Carry Ablation" width="100%"/>
+</p>
+
 All 4 checkpoints strictly matched at `ckpt-2000` on identical `MATH-500` subsets (`max_running_req=48`, `32K`, `naive` cache, single exclusive B300 GPU with HBM KV-capacity cap emulating `80 GiB` and `24 GiB` KV budgets — see [results/serving_4b_matched2k_unconfounded.json](results/serving_4b_matched2k_unconfounded.json)):
 
 | KV-Cap Tier | 4B `ckpt-2000` Model | KV Layers (`pool`) | Preempts | Wall (s) | Throughput (`tok/s`) | Official / Strict | **Strict Correct / Min** |
@@ -131,6 +142,10 @@ All 4 checkpoints strictly matched at `ckpt-2000` on identical `MATH-500` subset
 ---
 
 ## 5. Next-Gen Minimalist `CleanButterflyRes (BC-10)` & 1-Kernel Fused Triton
+
+<p align="center">
+  <img src="figures/fig4_bc10_minimalism_triton.png" alt="Figure 4: CleanButterflyRes BC-10 Parameter Compression, 1-Kernel Fused Triton Speed & Complete Scaling Curves" width="100%"/>
+</p>
 
 Forensics of trained `BC-9.0 @2000` weights revealed that `K_slots` and the `5H` controller projection carried massive historical redundancy and caused `√H` gradient-clip inflation. **`CleanButterflyRes` (`loopres/clean_butterfly_res.py`)** reduces the entire cavity+readout controller to one clean self-contained module with **zero `K_slots`, zero `√H` forward hacks, and zero `train.py` backward hooks** (using clean split zero-WD scalar LR groups + `theta_scale=0.25`):
 
@@ -168,8 +183,11 @@ butterfly-loop/
 │   └── prepare_benchmarks.py          # Prepare 5-Math (+ optional GPQA-Diamond) benchmark JSONLs
 ├── configs/                           # 13 standardized 4-GPU YAML configs (Official, BC-8.2, BC-9.0, BC-10E/H) + eval.yaml
 ├── figures/
-│   ├── butterfly_loop_master_20261219.png  # Publication-grade 4-panel master figure
-│   └── plot_master_figure.py          # Portable reproduction script reading results/*.json & archived curves
+│   ├── fig1_page1_teaser.png          # Paper Page-1 hero figure (Architecture, 4B 2x2 Grand Slam, Elastic Depth)
+│   ├── fig2_benchmarks_and_mechanism.png # 5-Math sweep, loop-suppression mechanism & 5-model OOD GPQA-Diamond
+│   ├── fig3_serving_and_1.7b.png      # Unconfounded 80G/24G serving Pareto & 1.7B 2x2 / wrap_carry ablation
+│   ├── fig4_bc10_minimalism_triton.png# CleanButterflyRes BC-10 param compression, 1-kernel Triton speed & scaling
+│   └── generate_paper_figures.py      # One-command reproduction script reading directly from results/*.json
 ├── results/                           # Sanitized, independently audited JSON results (5-Math, GPQA, Elastic, Serving, BC-10)
 ├── requirements.txt                   # Pinned Python & CUDA/C++20 dependency manifest for Day-1 cluster bootstrap
 ├── verify_bc82_gates.py               # FP64 autograd, zero cross-doc leakage, FSDP2 & minisgl parity suite (BC-8/9)
@@ -264,7 +282,7 @@ All 7 verified BF16 checkpoints (ready for HuggingFace `LoopResForCausalLM` and 
 | **`bc10h_1.7b_L3_perstep_ckpt1000/`** | Qwen3-1.7B | `per_step` (`56L`) | **`+33,667` (`12.9×` smaller)** | **Strongest 1.7B `BC-10`**: `-0.00320` CE vs Off (`100%` win, `0%` clip, steps `901..1000`) |
 | **`bc10e_1.7b_L3_perstep_ckpt1000/`** | Qwen3-1.7B | `per_step` (`56L`) | **`+819` (`530×` smaller)** | **`99.59%` Official decode speed** (`8.788 ms/step`, 1-kernel Triton) |
 
-ModelScope also hosts `archives/benchmarks_canonical_6.tar.gz` (all 6 canonical benchmark JSONLs including `GPQA-Diamond.jsonl`) and `archives/training_curves_archive.tar.gz` (sanitized per-step training curves for all 20 runs, used by [figures/plot_master_figure.py](figures/plot_master_figure.py)).
+ModelScope also hosts `archives/benchmarks_canonical_6.tar.gz` (all 6 canonical benchmark JSONLs including `GPQA-Diamond.jsonl`) and `archives/training_curves_archive.tar.gz` (sanitized per-step training curves for all 20 runs). All 4 README figures regenerate directly from `results/*.json` via `python figures/generate_paper_figures.py` ([figures/generate_paper_figures.py](figures/generate_paper_figures.py)).
 
 ---
 
