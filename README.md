@@ -37,33 +37,37 @@ Looped Transformers repeat a shared core of decoder layers $L$ times to scale te
 
 ---
 
-## 1. Headline Verified Results: Qwen3-4B `ckpt-2000` Paired 5-Math (`N = 2,774`)
+## 1. Headline Verified Results: Full `2×2` Qwen3-4B `ckpt-2000` Paired 5-Math (`N = 2,774`)
 
-Strict 1:1 Apple-to-Apple Pure-SFT (identical `Qwen3-4B-Base`, identical `Qwen3-235B-A22B-16k` data stream with `seed=42`, `262,144 tok/step`, **zero RL**, `bc9_wrap_carry=False`, `128/128` CUDA-graph HF↔Mini-SGLang parity verified on every checkpoint) evaluated paired trajectory-for-trajectory at 32K (`T=0.6, p=0.95, k=20`, `N = 2,774` trajectories across `1,274` unique problems; independent `math_verify` audit with **`0` grader discrepancies** — see [results/bc90_vs_bc82_vs_off_4b_ckpt2000_5math_paired_audit.json](results/bc90_vs_bc82_vs_off_4b_ckpt2000_5math_paired_audit.json) and [results/bc90_4b_sl_3way_ckpt2000_5math_paired_audit.json](results/bc90_4b_sl_3way_ckpt2000_5math_paired_audit.json)).
+Strict 1:1 Apple-to-Apple Pure-SFT (identical `Qwen3-4B-Base`, identical `Qwen3-235B-A22B-16k` data stream with `seed=42`, `262,144 tok/step`, **zero RL**, `bc9_wrap_carry=False`, CUDA-graph HF↔Mini-SGLang parity verified on every checkpoint) evaluated paired trajectory-for-trajectory at 32K (`T=0.6, p=0.95, k=20`, `N = 2,774` trajectories across `1,274` unique problems; independent `math_verify` audit with **`0/0/0` grader discrepancies** — see [results/bc90_vs_bc82_vs_off_4b_ckpt2000_5math_paired_audit.json](results/bc90_vs_bc82_vs_off_4b_ckpt2000_5math_paired_audit.json) and [results/bc90_4b_2x2_ckpt2000_5math_paired_audit.json](results/bc90_4b_2x2_ckpt2000_5math_paired_audit.json)).
 
-| Benchmark (32K) | Samples | Official 4B PS (`72L 2×KV`) | **BC-9.0 4B SL (`36L 1×KV`, 0 pre!)** | **BC-8.2 4B PS (`72L 2×KV`)** | **BC-9.0 4B PS (`72L 2×KV`)** | **$\Delta$ Strict (`BC-9.0 PS` vs Off)** |
-| --- | ---: | :---: | :---: | :---: | :---: | :---: |
-| **AIME 25** (30 $\times$ 16) | 480 | 25.21 / 21.04 | **30.21 / 26.46** | **32.29 / 27.29** | **31.67 / 29.38** | **+8.34 pp** |
-| **AIME 26** (30 $\times$ 16) | 480 | 24.17 / 20.21 | **26.04 / 22.71** | **28.12 / 25.21** | **27.71 / 26.04** | **+5.83 pp** |
-| **AMC 23** (40 $\times$ 16) | 640 | 64.53 / 56.41 | **67.81 / 61.72** | **69.22 / 63.59** | **72.34 / 65.31** | **+8.90 pp** |
-| **OlympiadBench** (674 $\times$ 1) | 674 | 56.08 / 48.07 | **56.68 / 51.48** | 54.90 / **49.70** | **59.50 / 54.75** | **+6.68 pp** |
-| **MATH-500** (500 $\times$ 1) | 500 | 82.00 / 75.80 | **84.00 / 79.40** | **85.00 / 81.40** | **86.60 / 83.40** | **+7.60 pp** |
-| **5-Bench Macro (Off / Strict)** | **2,774** | 50.40 / 44.31 | **52.95 / 48.35** | **53.91 / 49.44** | **55.56 / 51.78** | **+7.47 pp (`6.84σ`)** |
-| **Doc-Weighted (Off / Strict)** | **1,274** | 65.04 / 57.92 | **66.41 / 61.49** | **66.00 / 61.47** | **69.14 / 65.05** | **+7.13 pp (`5.73σ`)** |
-| **4×B300 Wall / tok/s / Preempts** | — | 15,660s / 3,531 / 362 | **14,006s / 3,601 / 0** | 13,977s / 3,594 / 270 | **13,140s / 3,684 / 122** | **−16.1% wall / −66.3% pre** |
+| Benchmark (32K) | Samples | Official 4B SL (`36L 1×KV`) | Official 4B PS (`72L 2×KV`) | **BC-9.0 4B SL (`36L 1×KV`, 0 pre!)** | **BC-8.2 4B PS (`72L 2×KV`)** | **BC-9.0 4B PS (`72L 2×KV`)** | **$\Delta$ Strict (`BC-9.0` vs Off: `1×KV` / `2×KV`)** |
+| --- | ---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **AIME 25** (30 $\times$ 16) | 480 | 25.62 / 19.79 | 25.21 / 21.04 | **30.21 / 26.46** | **32.29 / 27.29** | **31.67 / 29.38** | **+6.67 / +8.34 pp** |
+| **AIME 26** (30 $\times$ 16) | 480 | 23.54 / 17.08 | 24.17 / 20.21 | **26.04 / 22.71** | **28.12 / 25.21** | **27.71 / 26.04** | **+5.62 / +5.83 pp** |
+| **AMC 23** (40 $\times$ 16) | 640 | 61.88 / 50.62 | 64.53 / 56.41 | **67.81 / 61.72** | **69.22 / 63.59** | **72.34 / 65.31** | **+11.09 / +8.90 pp** |
+| **OlympiadBench** (674 $\times$ 1) | 674 | 49.70 / 40.21 | 56.08 / 48.07 | **56.68 / 51.48** | 54.90 / **49.70** | **59.50 / 54.75** | **+11.28 / +6.68 pp** |
+| **MATH-500** (500 $\times$ 1) | 500 | 82.60 / 74.20 | 82.00 / 75.80 | **84.00 / 79.40** | **85.00 / 81.40** | **86.60 / 83.40** | **+5.20 / +7.60 pp** |
+| **5-Bench Macro (Off / Strict)** | **2,774** | 48.67 / 40.38 | 50.40 / 44.31 | **52.95 / 48.35** | **53.91 / 49.44** | **55.56 / 51.78** | **+7.97 (`8.2σ`) / +7.47 (`6.8σ`) pp** |
+| **Doc-Weighted (Off / Strict)** | **1,274** | 61.81 / 52.85 | 65.04 / 57.92 | **66.41 / 61.49** | **66.00 / 61.47** | **69.14 / 65.05** | **+8.64 / +7.13 pp** |
+| **4×B300 Wall / tok/s / Preempts** | — | 16,563s / 3,483 / 0 | 15,660s / 3,531 / 362 | **14,006s / 3,601 / 0** | 13,977s / 3,594 / 270 | **13,140s / 3,684 / 122** | **−15.4% / −16.1% wall** |
 
-### Statistical Significance & Mechanistic Breakdown (`BC-9.0 > BC-8.2 > Official`)
+### Statistical Significance & Mechanistic Breakdown (`2×2` Factorial Audit)
 
-- **BC-9.0 4B PS vs Official 4B PS (5/5 benchmarks won at $p < 0.05$ on both Official & Strict)**:
+- **BC-9.0 4B PS vs Official 4B PS (`2×KV` vs `2×KV`, 5/5 benchmarks won at $p < 0.05$ on both Official & Strict)**:
   - **Strict Macro Pass@1**: **`+7.47 pp`** (50K doc-cluster bootstrap 95% CI `[+5.36, +9.64]`, **`z = +6.84`**, **`p = 7.94e-12`**); **Official Macro**: **`+5.17 pp`** (95% CI `[+3.41, +6.95]`, **`z = +5.74`**, **`p = 9.49e-9`**).
   - **Doc-Weighted**: **`+7.13 pp` Strict** (`z = +5.73, p = 1.02e-8`) / **`+4.09 pp` Official** (`z = +3.55, p = 3.80e-4`).
   - **Thought Closing & Repetition Suppression**: 5-bench Macro unclosed `</think>` drops **`-10.77 pp`** (`39.48% -> 28.71%`, **`z = 8.99, p = 2.45e-19`**; pooled `38.82% -> 28.41%`), average generation shortens by **`-2,424` tokens** (`z = -9.67, p = 4.24e-22`), and early `<4K` repetition loops drop **`-152` trajectories (`-26.8%`**, `568 -> 416`, `p = 3.2e-9`).
+- **BC-9.0 4B SL vs Official 4B SL (`1×KV` vs `1×KV`, 5/5 benchmarks won at $p < 0.01$ on Strict)**:
+  - **Strict Macro Pass@1**: **`+7.97 pp`** (`SE = 0.97`, **`p = 1.5e-16`**); **Official Macro**: **`+4.28 pp`** (`p = 1.9e-6`); **Doc-Weighted**: **`+8.64 pp` Strict** (`p = 3.1e-11`) / **`+4.59 pp` Official** (`p = 6.8e-5`).
+  - Cuts pooled unclosed `</think>` **`-11.75 pp`** (`45.82% -> 34.07%`, `p = 7.5e-26`), `<4K` early repetition loops **`-161` (`-24.1%`**, `668 -> 507`, `p = 7.0e-9`), DocWt length **`-2,632` tokens** (`p = 1.3e-15`), and wall-clock **`-2,557 s` (`-15.4%` faster)**.
 - **BC-9.0 4B PS vs BC-8.2 4B PS (Causal Proof of Phase-Dealiased $\theta_0$ + Step-Phase $\phi_t$, `+536` params)**:
   - **Strict Macro**: **`+2.34 pp`** (`p = 0.0126`); **Official Macro**: **`+1.66 pp`** (`p = 0.0384`); **Doc-Weighted**: **`+3.58 pp` Strict** (`p = 0.0019`) / **`+3.13 pp` Official** (`p = 0.0043`), completely repairing BC-8.2's OlympiadBench dip (`54.90 -> 59.50%` Official, `49.70 -> 54.75%` Strict).
-- **BC-9.0 4B SL (`36L 1×KV`) Beats `2×KV (72L)` Official 4B PS Across All 5/5 Benchmarks**:
-  - At **half the total KV cache** (`1×` vs `3×` looped-core KV) and **`0` vs `362` KV preemptions**, `BC-9.0 4B SL` beats `Official 4B PS` by **`+4.05 pp` Strict Macro** (`z = 3.81, p = 1.37e-4`), **`+2.55 pp` Official Macro** (`p = 0.0068`), and **`+3.57 pp` Strict Doc-Weighted** (`p = 0.0055`), while finishing **`-27.6 min` faster**.
-- **Honest Mechanistic Finding (3-Way Jointly-Closed Common Cohort, `n = 1,215`)**:
-  - Restricted to trajectories where all three models (`BC-9.0 PS`, `BC-8.2 PS`, `Official PS`) close `</think>`, accuracy is statistically identical: **`85.35%` (`BC-9.0`) vs `85.76%` (`BC-8.2`) vs `85.35%` (`Official`)** (`p = 1.000`). Nearly 100% of ButterflyRes's massive Pass@1 gain comes from suppressing early `<4K` degeneration loops and cleanly terminating reasoning chains — with zero loss in intrinsic conditional reasoning quality.
+- **Pareto Dominance: BC-9.0 4B SL (`36L 1×KV`) Beats `2×KV (72L)` Official 4B PS Across All 5/5 Benchmarks**:
+  - At **half the total KV cache** (`1×` vs `3×` looped-core KV) and **`0` vs `362` KV preemptions**, `BC-9.0 4B SL` beats `Official 4B PS` by **`+4.05 pp` Strict Macro** (`z = 3.81, p = 1.37e-4`), **`+2.55 pp` Official Macro** (`p = 0.0068`), and **`+3.57 pp` Strict Doc-Weighted** (`p = 0.0055`, DocWt Off `+1.36 pp` n.s. `p = 0.233`), while finishing **`-27.6 min` faster**.
+- **Honest `2×2` Factorial & Mechanistic Findings**:
+  - **Real `share_last` KV-Compression Tax**: Compressing `72L -> 36L` incurs a statistically significant **`-3.42 pp`** Strict Macro tax on `BC-9.0` (`p = 1.9e-4`) and **`-3.92 pp`** on `Official` (`p = 9.8e-6`); the `2×2` DiD interaction is non-significant (`p >= 0.13` across all metrics). `BC-9.0` dominates at `1×KV` via a large **`+7.5` to `+8.0 pp`** additive stability margin rather than immunity to KV compression.
+  - **Jointly-Closed Reasoning Equivalence**: Restricted to trajectories closed by all 3 `per_step` models (`n = 1,215`), accuracy is **`85.35%` (`BC-9.0 PS`) vs `85.76%` (`BC-8.2 PS`) vs `85.35%` (`Official PS`)** (`p = 1.000`); across all 4 models in the `2×2` (`n = 905`), accuracy is **`89.83%` (`BC-9.0 SL`), `89.61%` (`Official SL`), `89.39%` (`BC-9.0 PS`), `88.84%` (`Official PS`)** (all pairwise `p >= 0.37`). Oaxaca-Blinder decomposition confirms ~`92%–123%` of every gap is driven by suppressing/inducing degenerate `<4K`-onset repetition loops that block `</think>` closure.
 
 *(For reference, our 12K-step 4B Self-Live `1×KV` reference reaches `66.69%` Official / `64.48%` Strict Macro Pass@1 — see [results/official_selflive_4b_12k_5math.json](results/official_selflive_4b_12k_5math.json).)*
 
