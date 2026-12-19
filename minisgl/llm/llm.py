@@ -23,10 +23,6 @@ class RequestStatus:
     uid: int
     input_ids: List[int]
     output_ids: List[int]
-    include_stop_token: bool = False
-    sampled_logp: List[float] | None = None
-    topk_ids: List[List[int]] | None = None
-    topk_logp: List[List[float]] | None = None
     finished_by_eos: bool = False
 
 
@@ -68,10 +64,6 @@ class LLM(Scheduler):
                     input_ids.tolist() if isinstance(tokens_or_prompt, str) else tokens_or_prompt
                 ),
                 output_ids=[],
-                include_stop_token=bool(sampling_params.include_stop_token),
-                sampled_logp=[] if sampling_params.return_topk_logp > 0 else None,
-                topk_ids=[] if sampling_params.return_topk_logp > 0 else None,
-                topk_logp=[] if sampling_params.return_topk_logp > 0 else None,
             )
         self.counter += added
         self.pending_requests = self.pending_requests[added:]
@@ -80,15 +72,10 @@ class LLM(Scheduler):
     def offline_send_result(self, reply: List[DetokenizeMsg]) -> None:
         for msg in reply:
             status = self.status_map[msg.uid]
-            is_stop = msg.finished and (msg.next_token in self.stop_ids)
-            if is_stop:
+            if msg.finished and (msg.next_token in self.stop_ids):
                 status.finished_by_eos = True
-            if status.include_stop_token or (not is_stop):
+            else:
                 status.output_ids.append(msg.next_token)
-                if status.sampled_logp is not None and msg.sampled_logp is not None:
-                    status.sampled_logp.append(msg.sampled_logp)
-                    status.topk_ids.append(msg.topk_ids)
-                    status.topk_logp.append(msg.topk_logp)
 
     def generate(
         self,
@@ -109,22 +96,13 @@ class LLM(Scheduler):
         results: List[Dict[str, object]] = []
         for i in range(len(prompts)):
             status = self.status_map[i]
-            decode_ids = (
-                status.output_ids[:-1]
-                if (status.include_stop_token and status.finished_by_eos and status.output_ids)
-                else status.output_ids
+            results.append(
+                {
+                    "text": self.tokenizer.decode(status.output_ids),
+                    "token_ids": status.output_ids,
+                    "finished_by_eos": status.finished_by_eos,
+                }
             )
-            output_text = self.tokenizer.decode(decode_ids)
-            item: Dict[str, object] = {
-                "text": output_text,
-                "token_ids": status.output_ids,
-                "finished_by_eos": status.finished_by_eos,
-            }
-            if status.sampled_logp is not None:
-                item["sampled_logp"] = status.sampled_logp
-                item["topk_ids"] = status.topk_ids
-                item["topk_logp"] = status.topk_logp
-            results.append(item)
         return results
 
     def score(self, prompts: List[List[int]]) -> List[torch.Tensor]:

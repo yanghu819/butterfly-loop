@@ -4,6 +4,7 @@ shell around its `hidden`, and the AttnRes mixture as one Triton kernel."""
 from __future__ import annotations
 
 from abc import abstractmethod
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Sequence
 
 import torch
@@ -57,27 +58,17 @@ class LoopLayer(BaseOP):
                 for cache_id in cache_ids[1:]
             ]
 
-    def _project_qkv(self, x: torch.Tensor, slot: int = 0, x_q: torch.Tensor | None = None) -> torch.Tensor:
-        if x_q is None:
-            return self.self_attn.qkv_proj.forward(x)
-        qkv_proj = self.self_attn.qkv_proj
-        q_dim = self._attn[slot].qo_attn_dim
-        w = qkv_proj.weight
-        b = getattr(qkv_proj, "bias", None)
-        q = torch.nn.functional.linear(x_q, w[:q_dim], None if b is None else b[:q_dim])
-        kv = torch.nn.functional.linear(x, w[q_dim:], None if b is None else b[q_dim:])
-        return torch.cat([q, kv], dim=-1)
+    def _project_qkv(self, x: torch.Tensor) -> torch.Tensor:
+        return self.self_attn.qkv_proj.forward(x)
 
-    def attention(self, x: torch.Tensor, slot: int = 0, x_q: torch.Tensor | None = None) -> torch.Tensor:
-        """The attention update of `x`, the normed input (with optional decoupled `x_q` for MUDD-Q)."""
-        return self.self_attn.o_proj.forward(self._attn[slot].forward(self._project_qkv(x, slot, x_q=x_q)))
+    def attention(self, x: torch.Tensor, slot: int = 0) -> torch.Tensor:
+        """The attention update of `x`, the normed input."""
+        return self.self_attn.o_proj.forward(self._attn[slot].forward(self._project_qkv(x)))
 
-    def _qkv_post_rope(self, x: torch.Tensor, slot: int = 0, x_q: torch.Tensor | None = None):
-        from minisgl.core import get_global_ctx
-
+    def _qkv_post_rope(self, x: torch.Tensor, slot: int = 0):
         ctx = get_global_ctx()
         attn = self._attn[slot]
-        qkv = self._project_qkv(x, slot, x_q=x_q)
+        qkv = self._project_qkv(x)
         q, k, v = qkv.split([attn.qo_attn_dim, attn.kv_attn_dim, attn.kv_attn_dim], dim=-1)
         if attn.q_norm is not None:
             attn.q_norm.forward_inplace(q.view(-1, attn.num_qo_heads, attn.head_dim))
@@ -92,8 +83,8 @@ class LoopLayer(BaseOP):
             ctx,
         )
 
-    def attention_capture_kv(self, x: torch.Tensor, slot: int = 0, x_q: torch.Tensor | None = None):
-        q, k, v, attn, ctx = self._qkv_post_rope(x, slot, x_q=x_q)
+    def attention_capture_kv(self, x: torch.Tensor, slot: int = 0):
+        q, k, v, attn, ctx = self._qkv_post_rope(x, slot)
         o = ctx.attn_backend.forward(
             q, k.reshape(-1, attn.kv_attn_dim), v.reshape(-1, attn.kv_attn_dim), attn.layer_id, ctx.batch
         )
@@ -105,7 +96,6 @@ class LoopLayer(BaseOP):
         k_last: torch.Tensor,
         v_last: torch.Tensor,
         slot: int = 0,
-        x_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Exact Self-Live prefill attention for steps 0..L-2:
         each token m attends strictly to committed past final-step KV (`[cached_prefix, k_last[0..m-1]]`)
@@ -115,7 +105,7 @@ class LoopLayer(BaseOP):
         import math
         from flashinfer.prefill import single_prefill_with_kv_cache
 
-        q, k_live, v_live, attn, ctx = self._qkv_post_rope(x, slot, x_q=x_q)
+        q, k_live, v_live, attn, ctx = self._qkv_post_rope(x, slot)
         scale = attn.head_dim**-0.5
         ln2 = math.log(2.0)
         n_rep = attn.num_qo_heads // attn.num_kv_heads
@@ -231,7 +221,9 @@ def cache_layers(loop: Dict[str, Any]) -> int:
     if loop.get("kv_mode", "per_step") == "share_last":
         return loop["base_layers"]
     first, last = loop["loop_layers"]
-    return loop["base_layers"] + (loop["steps"] - 1) * (last - first)
+    env_steps = int(os.environ.get("LOOPRES_ACTIVE_STEPS", "0") or 0)
+    eff_steps = env_steps if env_steps > 0 else int(loop.get("active_steps", loop["steps"]))
+    return loop["base_layers"] + (eff_steps - 1) * (last - first)
 
 
 def stack_ids(layers: int, first: int, last: int, steps: int, kv_mode: str = "per_step") -> List[List[int]]:

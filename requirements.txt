@@ -1,0 +1,51 @@
+# =============================================================================
+# ButterflyRes (`butterfly-loop`) Dependencies
+# =============================================================================
+# System prerequisites:
+#   - NVIDIA GPU with CUDA Toolkit (`nvcc >= 12.4`) on PATH
+#   - C++20-capable host compiler (`g++ >= 11` or `clang++ >= 14`) for `minisgl/kernel`
+#     (`apache-tvm-ffi`) and `flashinfer-python` first-use JIT compilation
+#
+# Recommended installation:
+#   1. Install PyTorch matching your CUDA version (e.g. CUDA 12.4 / 12.6 / 12.8)
+#   2. pip install -r requirements.txt
+#   3. pip install "flash-attn>=2.7.0" --no-build-isolation
+# =============================================================================
+
+# --- Core Deep Learning & Fused Triton / FA2 Kernels ---
+torch>=2.6.0
+triton>=3.2.0
+numpy>=1.26.0
+
+# --- Transformers (Qwen3 rope_parameters v5+ API), Checkpoints & Data ---
+transformers>=5.0.0
+safetensors>=0.4.5
+huggingface-hub>=0.27.0
+datasets>=3.2.0
+modelscope>=1.22.0
+pyyaml>=6.0.1
+tqdm>=4.66.0
+
+# --- Mini-SGLang Inference Engine & Native C++20/CUDA JIT ---
+flashinfer-python>=0.2.3
+apache-tvm-ffi>=0.1.0
+ninja>=1.11.1
+pyzmq>=26.0.0
+msgpack>=1.0.8
+fastapi>=0.115.0
+uvicorn>=0.32.0
+pydantic>=2.9.0
+psutil>=6.0.0
+prompt-toolkit>=3.0.48
+
+# --- Official Math Verification & Grading ---
+math-verify>=0.7.0
+latex2sympy2-extended>=1.0.6
+
+# --- Plotting & Figures ---
+matplotlib>=3.8.0
+
+# --- Optional Packages ---
+# flash-attn>=2.7.0      # Install after torch with: pip install "flash-attn>=2.7.0" --no-build-isolation
+# sgl-kernel             # Optional Hopper (SM90) FA3 prefill backend for `--attn fa,fi`
+# wandb>=0.19.0          # Optional experiment tracking when `training.report_to: wandb`

@@ -70,8 +70,17 @@ class CacheManager:
         cached_len, new_handle = self.prefix_cache.insert_prefix(insert_ids, page_indices)
         # unlock until all operations on handle is done
         self.unlock(old_handle)
-        # this part is already in the prefix cache, free it
-        self._free(page_indices[old_handle.cached_len : cached_len])
+        # If an in-flight request's prefix was cached concurrently by another request, remap its page table
+        # to the canonical radix pages BEFORE freeing its duplicate pages (cloning first since page_indices
+        # views self.page_table).
+        dup_indices = page_indices[old_handle.cached_len : cached_len]
+        if not finished and cached_len > old_handle.cached_len:
+            dup_indices = dup_indices.clone()
+            matched = new_handle.get_matched_indices()
+            self.page_table[req.table_idx, old_handle.cached_len : cached_len] = matched[
+                old_handle.cached_len : cached_len
+            ]
+        self._free(dup_indices)
         if finished:  # this tail part should be freed
             self._free(page_indices[new_handle.cached_len :])
         else:  # keep the tail part, update the handle

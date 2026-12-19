@@ -1,22 +1,20 @@
-"""BC-8.0 Family (`BC-8.0`, `BC-8.0-Lite`, `BC-8.0-Atom`): Single Shared Every-Layer SO(4) Cavity + Fused Triton 6-Slot Reads.
+"""BC-8.2 & BC-9.0 Family: Single Shared Macro-Block SO(4) Cavity + Fused Triton Parameter-Free Cosine 6-Slot Reads.
 
-Supports both verified 6-slot Softmax read primitives:
-  - Mode A (`bc8_cosine_read = False`, `BC-8.0`): reuses exact verified `_BC7SM6Fn` (1D `p_sub, q_sub`, `K_slots [6, D]`).
-  - Mode B (`bc8_cosine_read = True`, `BC-8.0-Lite` & `BC-8.0-Atom`): Parameter-Free Cosine Cross-Attention
-    (ZERO `q_sub`! Only ONE 1D zero-init zero-WD vector `p_sub in R^D`, shared orthonormal `K_slots [7, D]`):
-      h_hat      = h * rsqrt(mean(h^2, dim=-1) + eps)                     [N, D]
-      all6       = [h_hat, S_hat_0, S_hat_1, S_hat_2, S_hat_3, S_hat_4]   [N, 6, D]
-      proj       = K_slots @ p_sub                                        [7]
-      bias       = proj[:6] + [b_h_init, 0, 0, 0, 0, 0]                   [6]
-      tau        = proj[6]                                                scalar
-      cos_sim_k  = mean(h_hat * all6_k, dim=-1)                           [N, 6]
-      logits_k   = bias_k + tau * cos_sim_k                               [N, 6]
-      w          = softmax(logits, dim=-1)                                [N, 6]
-      u_mix      = sum_k w_k * all6_k                                     [N, D]
-      u_hat      = u_mix * rsqrt(clamp_min(mean(u_mix^2, dim=-1), 1e-6))  [N, D]
+Parameter-Free Cosine Cross-Attention (ZERO `q_sub`! Only ONE 1D zero-init zero-WD vector `p_sub in R^D`,
+shared orthonormal `K_slots [7, D]`):
+    h_hat      = h * rsqrt(mean(h^2, dim=-1) + eps)                     [N, D]
+    all6       = [h_hat, S_hat_0, S_hat_1, S_hat_2, S_hat_3, S_hat_4]   [N, 6, D]
+    proj       = K_slots @ p_sub                                        [7]
+    bias       = proj[:6] + [b_h_init, 0, 0, 0, 0, 0]                   [6]
+    tau        = proj[6]                                                scalar
+    cos_sim_k  = mean(h_hat * all6_k, dim=-1)                           [N, 6]
+    logits_k   = bias_k + tau * cos_sim_k                               [N, 6]
+    w          = softmax(logits, dim=-1)                                [N, 6]
+    u_mix      = sum_k w_k * all6_k                                     [N, D]
+    u_hat      = u_mix * rsqrt(clamp_min(mean(u_mix^2, dim=-1), 1e-6))  [N, D]
 
-      - Sublayer mode (`is_coda=False`): out = gamma_ln * u_hat           (replaces Qwen3RMSNorm completely)
-      - Coda mode     (`is_coda=True`):  out = rms(u_ref) * u_hat         (exact RMS preservation, grad flows into u_ref)
+    - Sublayer mode (`is_coda=False`): out = gamma_ln * u_hat           (replaces Qwen3RMSNorm completely)
+    - Coda mode     (`is_coda=True`):  out = rms(u_ref) * u_hat         (exact RMS preservation, grad flows into u_ref)
 
 `_BC8CosSM6Fn` uses a single fused Triton forward kernel and a single zero-atomic analytical backward kernel,
 100% CUDA-graph safe, supporting arbitrary `D` (2048, 2560, 4096, ...).
@@ -30,11 +28,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-from loopres.butterfly_cavity_70 import (
-    bc70_build_bank,
-    bc70_sm6_coda,
-    bc70_sm6_sublayer,
-)
+from loopres.butterfly_cavity_50 import _BC50NormPackFn
 
 try:
     import triton
@@ -45,7 +39,7 @@ except Exception:
     HAS_TRITON = False
 
 
-def make_bc8_k_slots(hidden_size: int, rows: int = 6, seed: int = 42) -> torch.Tensor:
+def make_bc8_k_slots(hidden_size: int, rows: int = 7, seed: int = 42) -> torch.Tensor:
     """Deterministic QR-orthonormal key basis in R^{rows x D}, scaled by sqrt(D) (row RMS = 1.0)."""
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     mat = torch.randn((int(hidden_size), int(rows)), generator=gen, dtype=torch.float32)
@@ -53,7 +47,22 @@ def make_bc8_k_slots(hidden_size: int, rows: int = 6, seed: int = 42) -> torch.T
     return (q.T * math.sqrt(int(hidden_size))).contiguous()
 
 
-bc80_build_bank = bc70_build_bank
+def bc80_build_bank(h0: torch.Tensor, M: torch.Tensor) -> torch.Tensor:
+    """Build differentiable 5-slot bank S_hat = [RMSNorm(h_0), CavityRMSNorm(M)] in R^{N x 5 x D} (NOT detached!)."""
+    N, G, S, DH = M.shape
+    assert G == 1 and S == 4
+    D = DH
+    h0_g = h0.contiguous().view(N, 1, D)
+    if HAS_TRITON and h0.is_cuda and h0.dtype != torch.float64 and M.dtype != torch.float64:
+        Z = _BC50NormPackFn.apply(h0_g, M)  # (1, N, 5*D)
+    else:
+        acc_dt = torch.float64 if (h0.dtype == torch.float64 or M.dtype == torch.float64) else torch.float32
+        yf = h0_g.to(acc_dt)
+        y_norm = yf * torch.rsqrt(yf.square().mean(dim=-1, keepdim=True) + 1e-5)
+        mf = M.to(acc_dt)
+        m_norm = mf * torch.rsqrt(mf.square().mean(dim=(-2, -1), keepdim=True) + 1e-2)
+        Z = torch.cat([y_norm.unsqueeze(2), m_norm], dim=2).reshape(N, G, 5 * D).transpose(0, 1).to(h0.dtype)
+    return Z.view(N, 5, D)
 
 
 if HAS_TRITON:
@@ -589,48 +598,3 @@ def bc80_cos_sm6_coda_ref(
     rms_ref = torch.sqrt(ref_f.square().mean(dim=-1, keepdim=True) + float(eps))
     out = (u_hat * rms_ref).to(dt)
     return out.view(orig_shape)
-
-
-def bc80_read_sublayer(
-    h: torch.Tensor,
-    S_hat: torch.Tensor,
-    p_sub: torch.Tensor,
-    q_sub: Optional[torch.Tensor],
-    K_slots: torch.Tensor,
-    gamma_ln: torch.Tensor,
-    cosine_read: bool = False,
-    b_h_init: float = 4.0,
-    eps: float = 1e-6,
-    stats_out: Optional[list] = None,
-    proj_bias: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    if cosine_read:
-        return bc80_cos_sm6_sublayer(
-            h, S_hat, p_sub, K_slots, gamma_ln, b_h_init=b_h_init, eps=eps, stats_out=stats_out, proj_bias=proj_bias
-        )
-    assert q_sub is not None
-    return bc70_sm6_sublayer(
-        h, S_hat, p_sub, q_sub, K_slots, gamma_ln, b_h_init=b_h_init, eps=eps, stats_out=stats_out, proj_bias=proj_bias
-    )
-
-
-def bc80_read_coda(
-    h: torch.Tensor,
-    S_hat: torch.Tensor,
-    p_sub: torch.Tensor,
-    q_sub: Optional[torch.Tensor],
-    K_slots: torch.Tensor,
-    u_ref: torch.Tensor,
-    cosine_read: bool = False,
-    b_h_init: float = 4.0,
-    eps: float = 1e-6,
-    stats_out: Optional[list] = None,
-) -> torch.Tensor:
-    if cosine_read:
-        return bc80_cos_sm6_coda(
-            h, S_hat, p_sub, K_slots, u_ref, b_h_init=b_h_init, eps=eps, stats_out=stats_out
-        )
-    assert q_sub is not None
-    return bc70_sm6_coda(
-        h, S_hat, p_sub, q_sub, K_slots, u_ref, b_h_init=b_h_init, eps=eps, stats_out=stats_out
-    )

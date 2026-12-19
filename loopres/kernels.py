@@ -101,19 +101,34 @@ def _mix_backward(
 
 
 _PIN_RING: torch.Tensor | None = None
+_PIN_EVENTS: list[torch.cuda.Event | None] = [None] * 128
 _PIN_SLOT: int = 0
 
+
 def _pointers(tensors: list[torch.Tensor]) -> torch.Tensor:
-    global _PIN_RING, _PIN_SLOT
+    global _PIN_RING, _PIN_EVENTS, _PIN_SLOT
     n = len(tensors)
     if _PIN_RING is None or _PIN_RING.size(1) < n:
+        for ev in _PIN_EVENTS:
+            if ev is not None:
+                ev.synchronize()
         _PIN_RING = torch.empty((128, max(32, n)), dtype=torch.int64, device="cpu", pin_memory=True)
+        _PIN_EVENTS = [None] * 128
     slot = _PIN_SLOT & 127
     _PIN_SLOT += 1
+    ev = _PIN_EVENTS[slot]
+    if ev is not None:
+        ev.synchronize()
     row = _PIN_RING[slot, :n]
     for i, t in enumerate(tensors):
         row[i] = t.data_ptr()
-    return row.to(tensors[0].device, non_blocking=True)
+    dev = tensors[0].device
+    out = row.to(dev, non_blocking=True)
+    if ev is None:
+        ev = torch.cuda.Event()
+        _PIN_EVENTS[slot] = ev
+    ev.record(torch.cuda.current_stream(dev))
+    return out
 
 
 class _Mix(torch.autograd.Function):

@@ -1,0 +1,409 @@
+{
+  "benchmark": "GPQA-Diamond (Cross-Domain Graduate-Level STEM OOD Evaluation, Qwen3-4B Pure-SFT ckpt-2000)",
+  "protocol": {
+    "n_docs": 198,
+    "samples_per_doc": 4,
+    "n_trajs": 792,
+    "max_new_tokens": 32768,
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "seed": 42,
+    "cache_type": "naive",
+    "note_on_runtime": "official_4b_sl_2k ran 4-GPU data-parallel (dp_world=4); single-GPU runs (dp_world=1) ran concurrently one model per B300 GPU under identical deterministic per-(doc, sample) seeds and naive KV cache."
+  },
+  "completed_models": {
+    "bc90_4b_ps_2k": {
+      "status": "completed",
+      "label": "BC-9.0 4B PS (72L 2xKV)",
+      "kv_mode": "per_step",
+      "kv_layers": 72,
+      "extra_params": 369341,
+      "dp_world": 1,
+      "max_running_req": 80,
+      "kv_pool_tokens_per_gpu": 795201,
+      "total_preemptions": 325,
+      "wall_sec": 17233.1,
+      "aggregate_tok_per_s": 913.57,
+      "n_docs": 198,
+      "n_trajs": 792,
+      "samples_per_doc": 4,
+      "official_pass1": 44.07,
+      "strict_post_think_pass1": 29.04,
+      "pass_at_4_official": 68.69,
+      "pass_at_4_strict": 52.53,
+      "unclosed_think_pct": 49.24,
+      "truncation_pct": 49.62,
+      "avg_gen_tokens": 19849.1,
+      "avg_correct_gen_tokens": 6584.3,
+      "independent_rescore_discrepancies": 0,
+      "per_rank": []
+    },
+    "bc90_4b_sl_2k": {
+      "status": "completed",
+      "label": "BC-9.0 4B SL (36L 1xKV)",
+      "kv_mode": "share_last",
+      "kv_layers": 36,
+      "extra_params": 369341,
+      "dp_world": 1,
+      "max_running_req": 80,
+      "kv_pool_tokens_per_gpu": 1590403,
+      "total_preemptions": 228,
+      "wall_sec": 17062.23,
+      "aggregate_tok_per_s": 1036.46,
+      "n_docs": 198,
+      "n_trajs": 792,
+      "samples_per_doc": 4,
+      "official_pass1": 41.92,
+      "strict_post_think_pass1": 23.86,
+      "pass_at_4_official": 67.17,
+      "pass_at_4_strict": 46.46,
+      "unclosed_think_pct": 60.23,
+      "truncation_pct": 60.48,
+      "avg_gen_tokens": 22296.5,
+      "avg_correct_gen_tokens": 5757.3,
+      "independent_rescore_discrepancies": 0,
+      "per_rank": []
+    },
+    "official_4b_sl_2k": {
+      "status": "completed",
+      "label": "Official 4B SL (36L 1xKV)",
+      "kv_mode": "share_last",
+      "kv_layers": 36,
+      "extra_params": 686080,
+      "dp_world": 4,
+      "max_running_req": 80,
+      "kv_pool_tokens_per_gpu": 1590389,
+      "total_preemptions": 123,
+      "wall_sec": 4969.87,
+      "aggregate_tok_per_s": 3976.23,
+      "n_docs": 198,
+      "n_trajs": 792,
+      "samples_per_doc": 4,
+      "official_pass1": 41.92,
+      "strict_post_think_pass1": 20.58,
+      "pass_at_4_official": 68.69,
+      "pass_at_4_strict": 42.93,
+      "unclosed_think_pct": 65.15,
+      "truncation_pct": 65.53,
+      "avg_gen_tokens": 23922.4,
+      "avg_correct_gen_tokens": 6685.0,
+      "independent_rescore_discrepancies": 0,
+      "per_rank": []
+    },
+    "official_4b_ps_2k": {
+      "status": "completed",
+      "label": "Official 4B PS (72L 2xKV)",
+      "kv_mode": "per_step",
+      "kv_layers": 72,
+      "extra_params": 686080,
+      "dp_world": 1,
+      "max_running_req": 80,
+      "kv_pool_tokens_per_gpu": 795194,
+      "total_preemptions": 394,
+      "wall_sec": 18739.95,
+      "aggregate_tok_per_s": 898.82,
+      "n_docs": 198,
+      "n_trajs": 792,
+      "samples_per_doc": 4,
+      "official_pass1": 42.55,
+      "strict_post_think_pass1": 25.63,
+      "pass_at_4_official": 67.68,
+      "pass_at_4_strict": 46.46,
+      "unclosed_think_pct": 55.81,
+      "truncation_pct": 55.81,
+      "avg_gen_tokens": 21239.1,
+      "avg_correct_gen_tokens": 6169.5,
+      "independent_rescore_discrepancies": 0,
+      "per_rank": []
+    },
+    "bc82_4b_ps_2k": {
+      "status": "completed",
+      "label": "BC-8.2 4B PS (72L 2xKV)",
+      "kv_mode": "per_step",
+      "kv_layers": 72,
+      "extra_params": 368805,
+      "dp_world": 1,
+      "max_running_req": 80,
+      "kv_pool_tokens_per_gpu": 795201,
+      "total_preemptions": 449,
+      "wall_sec": 20453.8,
+      "aggregate_tok_per_s": 886.04,
+      "n_docs": 198,
+      "n_trajs": 792,
+      "samples_per_doc": 4,
+      "official_pass1": 42.42,
+      "strict_post_think_pass1": 23.11,
+      "pass_at_4_official": 69.19,
+      "pass_at_4_strict": 44.95,
+      "unclosed_think_pct": 60.73,
+      "truncation_pct": 61.36,
+      "avg_gen_tokens": 22852.2,
+      "avg_correct_gen_tokens": 6932.5,
+      "independent_rescore_discrepancies": 0,
+      "per_rank": []
+    }
+  },
+  "pending_models_at_pre_shutdown": {},
+  "paired_doc_cluster_bootstrap": {
+    "bc90_4b_sl_vs_official_4b_sl": {
+      "model_a": "bc90_4b_sl_2k",
+      "model_b": "official_4b_sl_2k",
+      "strict_post_think_pass1": {
+        "n_docs": 198,
+        "delta_pp": 3.28,
+        "se_pp": 1.62,
+        "ci95_pp": [
+          0.13,
+          6.44
+        ],
+        "z_score": 2.02,
+        "p_two_sided": 0.043226
+      },
+      "official_pass1": {
+        "n_docs": 198,
+        "delta_pp": 0.0,
+        "se_pp": 1.84,
+        "ci95_pp": [
+          -3.54,
+          3.66
+        ],
+        "z_score": 0.0,
+        "p_two_sided": 1.0
+      },
+      "unclosed_think_pct": {
+        "n_docs": 198,
+        "delta_pp": -4.92,
+        "se_pp": 1.96,
+        "ci95_pp": [
+          -8.71,
+          -1.14
+        ],
+        "z_score": -2.51,
+        "p_two_sided": 0.011915
+      }
+    },
+    "bc90_4b_ps_vs_official_4b_sl": {
+      "model_a": "bc90_4b_ps_2k",
+      "model_b": "official_4b_sl_2k",
+      "strict_post_think_pass1": {
+        "n_docs": 198,
+        "delta_pp": 8.46,
+        "se_pp": 1.76,
+        "ci95_pp": [
+          5.05,
+          11.87
+        ],
+        "z_score": 4.82,
+        "p_two_sided": 1.4431e-06
+      },
+      "official_pass1": {
+        "n_docs": 198,
+        "delta_pp": 2.15,
+        "se_pp": 1.98,
+        "ci95_pp": [
+          -1.64,
+          6.06
+        ],
+        "z_score": 1.09,
+        "p_two_sided": 0.27722
+      },
+      "unclosed_think_pct": {
+        "n_docs": 198,
+        "delta_pp": -15.91,
+        "se_pp": 2.06,
+        "ci95_pp": [
+          -19.95,
+          -11.87
+        ],
+        "z_score": -7.74,
+        "p_two_sided": 1.0113e-14
+      }
+    },
+    "bc90_4b_ps_vs_bc90_4b_sl": {
+      "model_a": "bc90_4b_ps_2k",
+      "model_b": "bc90_4b_sl_2k",
+      "strict_post_think_pass1": {
+        "n_docs": 198,
+        "delta_pp": 5.18,
+        "se_pp": 1.75,
+        "ci95_pp": [
+          1.77,
+          8.59
+        ],
+        "z_score": 2.96,
+        "p_two_sided": 0.003047
+      },
+      "official_pass1": {
+        "n_docs": 198,
+        "delta_pp": 2.15,
+        "se_pp": 1.86,
+        "ci95_pp": [
+          -1.52,
+          5.81
+        ],
+        "z_score": 1.16,
+        "p_two_sided": 0.24809
+      },
+      "unclosed_think_pct": {
+        "n_docs": 198,
+        "delta_pp": -10.98,
+        "se_pp": 2.11,
+        "ci95_pp": [
+          -15.15,
+          -6.82
+        ],
+        "z_score": -5.2,
+        "p_two_sided": 2.0198e-07
+      }
+    },
+    "bc90_4b_ps_vs_official_4b_ps": {
+      "model_a": "bc90_4b_ps_2k",
+      "model_b": "official_4b_ps_2k",
+      "strict_post_think_pass1": {
+        "n_docs": 198,
+        "delta_pp": 3.41,
+        "se_pp": 1.64,
+        "ci95_pp": [
+          0.25,
+          6.69
+        ],
+        "z_score": 2.08,
+        "p_two_sided": 0.037337
+      },
+      "official_pass1": {
+        "n_docs": 198,
+        "delta_pp": 1.52,
+        "se_pp": 1.87,
+        "ci95_pp": [
+          -2.15,
+          5.18
+        ],
+        "z_score": 0.81,
+        "p_two_sided": 0.4189
+      },
+      "unclosed_think_pct": {
+        "n_docs": 198,
+        "delta_pp": -6.57,
+        "se_pp": 2.19,
+        "ci95_pp": [
+          -10.98,
+          -2.4
+        ],
+        "z_score": -2.99,
+        "p_two_sided": 0.0027632
+      }
+    },
+    "bc90_4b_sl_vs_official_4b_ps": {
+      "model_a": "bc90_4b_sl_2k",
+      "model_b": "official_4b_ps_2k",
+      "strict_post_think_pass1": {
+        "n_docs": 198,
+        "delta_pp": -1.77,
+        "se_pp": 1.66,
+        "ci95_pp": [
+          -4.92,
+          1.52
+        ],
+        "z_score": -1.07,
+        "p_two_sided": 0.28558
+      },
+      "official_pass1": {
+        "n_docs": 198,
+        "delta_pp": -0.63,
+        "se_pp": 1.89,
+        "ci95_pp": [
+          -4.42,
+          3.03
+        ],
+        "z_score": -0.33,
+        "p_two_sided": 0.73832
+      },
+      "unclosed_think_pct": {
+        "n_docs": 198,
+        "delta_pp": 4.42,
+        "se_pp": 2.14,
+        "ci95_pp": [
+          0.25,
+          8.59
+        ],
+        "z_score": 2.07,
+        "p_two_sided": 0.038578
+      }
+    },
+    "bc90_4b_ps_vs_bc82_4b_ps": {
+      "model_a": "bc90_4b_ps_2k",
+      "model_b": "bc82_4b_ps_2k",
+      "strict_post_think_pass1": {
+        "n_docs": 198,
+        "delta_pp": 5.93,
+        "se_pp": 1.77,
+        "ci95_pp": [
+          2.53,
+          9.47
+        ],
+        "z_score": 3.34,
+        "p_two_sided": 0.000827
+      },
+      "official_pass1": {
+        "n_docs": 198,
+        "delta_pp": 1.64,
+        "se_pp": 1.78,
+        "ci95_pp": [
+          -1.89,
+          5.18
+        ],
+        "z_score": 0.92,
+        "p_two_sided": 0.356545
+      },
+      "unclosed_think_pct": {
+        "n_docs": 198,
+        "delta_pp": -11.49,
+        "se_pp": 2.17,
+        "ci95_pp": [
+          -15.78,
+          -7.2
+        ],
+        "z_score": -5.29,
+        "p_two_sided": 1.22e-07
+      }
+    },
+    "bc82_4b_ps_vs_official_4b_ps": {
+      "model_a": "bc82_4b_ps_2k",
+      "model_b": "official_4b_ps_2k",
+      "strict_post_think_pass1": {
+        "n_docs": 198,
+        "delta_pp": -2.53,
+        "se_pp": 1.59,
+        "ci95_pp": [
+          -5.68,
+          0.51
+        ],
+        "z_score": -1.59,
+        "p_two_sided": 0.111619
+      },
+      "official_pass1": {
+        "n_docs": 198,
+        "delta_pp": -0.13,
+        "se_pp": 1.7,
+        "ci95_pp": [
+          -3.54,
+          3.16
+        ],
+        "z_score": -0.07,
+        "p_two_sided": 0.94066
+      },
+      "unclosed_think_pct": {
+        "n_docs": 198,
+        "delta_pp": 4.92,
+        "se_pp": 1.91,
+        "ci95_pp": [
+          1.14,
+          8.71
+        ],
+        "z_score": 2.58,
+        "p_two_sided": 0.009886
+      }
+    }
+  }
+}

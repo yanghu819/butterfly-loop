@@ -1,5 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass
+import os
 from typing import Any, Dict
 
 from transformers import PretrainedConfig
@@ -44,30 +45,29 @@ class ModelConfig:
         if getattr(config, "loop_layers", None):
             from .loop import cache_layers
 
+            steps = int(getattr(config, "steps", 3))
+            env_steps = int(os.environ.get("LOOPRES_ACTIVE_STEPS", "0") or 0)
+            active_steps = env_steps if env_steps > 0 else steps
             loop = {
-                "steps": config.steps,
+                "steps": steps,
+                "active_steps": active_steps,
                 "loop_layers": tuple(config.loop_layers),
-                "attn_res_blocks": config.attn_res_blocks,
-                "previous_step": config.previous_step,
+                "attn_res_blocks": int(getattr(config, "attn_res_blocks", 2)),
+                "previous_step": int(getattr(config, "previous_step", 1)),
                 "base_layers": num_layers,
                 "kv_mode": getattr(config, "kv_mode", "per_step"),
                 "residual_mode": getattr(config, "residual_mode", "attn_res"),
                 "macro_blocks": getattr(config, "macro_blocks", 7),
-                "bc4_groups": getattr(config, "bc4_groups", 16),
+                "bc4_groups": getattr(config, "bc4_groups", 1),
                 "bc4_no_rot": getattr(config, "bc4_no_rot", False),
-                "bc4_no_damp": getattr(config, "bc4_no_damp", False),
-                "bc4_softmax_read": getattr(config, "bc4_softmax_read", False),
                 "bc50_norm_p": getattr(config, "bc50_norm_p", 0.50),
                 "bc7_bh_init": getattr(config, "bc7_bh_init", 3.0),
-                "bc8_cosine_read": getattr(config, "bc8_cosine_read", False),
-                "bc8_mudd_q": getattr(config, "bc8_mudd_q", True),
+                "bc8_cosine_read": getattr(config, "bc8_cosine_read", True),
                 "bc8_macro_blocks": getattr(config, "bc8_macro_blocks", 0),
                 "bc8_depth_bias": getattr(config, "bc8_depth_bias", False),
                 "bc8_depth_bias_scale": getattr(config, "bc8_depth_bias_scale", 0.0),
                 "bc9_step_phase": getattr(config, "bc9_step_phase", False),
                 "bc9_wrap_carry": getattr(config, "bc9_wrap_carry", False),
-                "clean_butterfly_slots": getattr(config, "clean_butterfly_slots", 4),
-                "clean_butterfly_unified_read": getattr(config, "clean_butterfly_unified_read", False),
                 "clean_butterfly_dynamic_y": getattr(config, "clean_butterfly_dynamic_y", False),
                 "clean_butterfly_geo_gate": getattr(config, "clean_butterfly_geo_gate", False),
                 "clean_butterfly_shared_bank_gate": getattr(config, "clean_butterfly_shared_bank_gate", False),

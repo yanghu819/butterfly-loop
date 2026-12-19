@@ -71,6 +71,20 @@ Strict 1:1 Apple-to-Apple Pure-SFT (identical `Qwen3-4B-Base`, identical `Qwen3-
 
 *(For reference, our 12K-step 4B Self-Live `1×KV` reference reaches `66.69%` Official / `64.48%` Strict Macro Pass@1 — see [results/official_selflive_4b_12k_5math.json](results/official_selflive_4b_12k_5math.json).)*
 
+### Cross-Domain Graduate STEM OOD Results: `GPQA-Diamond` (`ckpt-2000`, All 5 Models Complete, `N = 792`)
+
+Evaluated zero-shot out-of-distribution on `GPQA-Diamond` (`198 × 4 = 792` paired 32K trajectories, `T=0.6, p=0.95, k=20`, independent MC re-scorer **`0` discrepancies** across all 5 completed models — see [results/gpqa_diamond_4b_ckpt2000_summary.json](results/gpqa_diamond_4b_ckpt2000_summary.json)):
+
+| 4B `ckpt-2000` Model (`GPQA-Diamond`) | KV Cache | Official / **Strict Pass@1** | Strict Pass@4 | Unclosed `</think>` | Avg Gen Tokens | Paired $\Delta$ Strict vs Matched-KV Official |
+| --- | :---: | :---: | :---: | :---: | ---: | :---: |
+| **Official 4B SL** | `36L (1×KV)` | 41.92 / 20.58% | 42.93% | 65.15% | 23,922 | Baseline (`1×KV`) |
+| **BC-9.0 4B SL** | **`36L (1×KV)`** | 41.92 / **23.86%** | **46.46%** | **60.23%** (`−4.92 pp`) | **22,297** | **`+3.28 pp` (`p = 0.043`, matches `2×KV` Off PS Pass@4!)** |
+| **BC-8.2 4B PS** | `72L (2×KV)` | 42.42 / 23.11% | 44.95% | 60.73% (`+4.92 pp`) | 22,852 | `−2.53 pp` (`p = 0.112` n.s.; **BC-9.0 beats BC-8.2 `+5.93 pp, p = 8.3e-4`!**) |
+| **Official 4B PS** | `72L (2×KV)` | 42.55 / 25.63% | 46.46% | 55.81% | 21,239 | Baseline (`2×KV`) |
+| **BC-9.0 4B PS** | **`72L (2×KV)`** | **44.07 / 29.04%** | **52.53%** | **49.24%** (`−6.57 pp`) | **19,849** | **`+3.41 pp` (`p = 0.037`, `+6.07 pp` Strict Pass@4)** |
+
+*(Pure-math SFT transfers `BC-9.0`'s loop-suppression and `</think>`-closing gain directly to graduate-level physics, chemistry, and biology OOD reasoning under both `2×KV` and `1×KV`; notably, `BC-8.2` trails Official PS by `−2.53 pp` Strict on OOD STEM, whereas `BC-9.0`'s `+536` phase-dealiased step-phase parameters lift Strict Pass@1 by **`+5.93 pp` (`p = 8.3e-4`)** and cut unclosed chains **`−11.49 pp` (`p = 1.2e-7`)**.)*
+
 ---
 
 ## 2. Qwen3-1.7B `ckpt-2000` Paired 5-Math & Honest `wrap_carry` Ablation (`N = 2,774`)
@@ -124,8 +138,9 @@ Forensics of trained `BC-9.0 @2000` weights revealed that `K_slots` and the `5H`
   - **Official LoopRes 1.7B**: `8.7526 ms/step` (`5,484.1 tok/s`)
   - **`BC-10E` (`+819` params, `530×` smaller, 1-kernel fused Triton)**: **`8.7884 ms/step` (`5,461.7 tok/s`) = `99.59%` of Official speed (`+36 µs/step`!)** — `+5.48%` faster than fused `BC-8.0` (`9.2704 ms/step`); `cos_min=0.999566`, `100.0%` greedy `[31, 31, 31, 31]` (`127/128` top-1 with 1 BF16 tie-flip).
   - **`BC-10D` (`+33,523` params, `13.0×` smaller, 1-kernel fused Triton)**: **`8.9883 ms/step` (`5,340.3 tok/s`) = `97.38%` of Official speed**, strict `PASS` parity (`128/128` top-1, `100.0%` greedy `[31, 31, 31, 31]`).
-- **Live 4B Scaling Proof (`BC-10H 4B`, `+42,059` params = `16.3×` smaller than Official 4B, [results/bc10_scaling_curves.json](results/bc10_scaling_curves.json))**:
-  - Over steps `232–281` on identical `Qwen3-4B-Base` batches (`seed=42`), **`BC-10H 4B` beats `BC-9.0 4B` by `-0.00104` CE (`90.0%` step win rate)**, crushes `Official 4B` by **`-0.01078` CE (`100.0%` win rate)**, and lowers gradient clipping (`26.0%` vs `BC-9.0 38.0%`).
+- **Complete 400-Step 4B & 1,000-Step 1.7B Scaling Proof (`BC-10H`, [results/bc10_scaling_curves.json](results/bc10_scaling_curves.json))**:
+  - **`BC-10H 4B` (`+42,059` params = `16.3×` smaller than Official 4B, complete steps `1..400`, `seed=42`)**: Achieves a **`100.0%` step win rate over `Official 4B` across every 50-step window `101..400`** (`-0.05167` in `101..150`, `-0.02116` in `151..200`, `-0.01357` in `201..250`, `-0.00959` in `251..300`, `-0.00795` in `301..350`, `-0.00628` in `351..400`; **`-0.01837` CE overall across `101..400`**) while cutting gradient-clip rate to **`18.7%`** (vs `50.0%` Official 4B and `31.0%` `BC-9.0 4B`). Against `BC-9.0 4B PS` (`+369,341` params), `BC-10H 4B` **leads through step `300`** (`70%–88%` step win rate; `-0.00066` in `201..250`, `-0.00085` in `251..300`), crosses near even at `301..350` (`+0.00039` CE; overall `101..400` `-0.00008` CE, `59.7%` win), and trails by `+0.00142` CE in `351..400` post-warmup because conservative `clean_butterfly_read_lr=6e-3` kept `bc10_coda_replace` at `0.0887` at step `400` — making `clean_butterfly_read_lr=1.2e-2` the primary Day-1 tuning target on the next cluster.
+  - **`BC-10H 1.7B` (`+33,667` params = `12.9×` smaller than Official 1.7B, complete steps `1..1000` with `read_lr=1.2e-2`)**: Reaches `bc10_coda_replace = 0.42`, beating `Official 1.7B` across `901..1000` by **`-0.00320` CE (`100.0%` win rate, `0.0%` clip)** — the strongest of all 1.7B `BC-10` variants — and closing within `+0.00039` CE of `BC-9.0 1.7B`.
 
 ---
 
@@ -134,57 +149,86 @@ Forensics of trained `BC-9.0 @2000` weights revealed that `K_slots` and the `5H`
 ```text
 butterfly-loop/
 ├── loopres/
-│   ├── model.py                       # LoopResConfig, LoopResModel, LoopResForCausalLM (AttnRes, Self-Live, BC-5..10)
-│   ├── clean_butterfly_res.py         # Minimalist CleanButterflyRes (BC-10E / 10F / 10H) module
+│   ├── model.py                       # LoopResConfig, LoopResModel, LoopResForCausalLM (AttnRes, Self-Live, BC-8.2/9.0/10)
+│   ├── clean_butterfly_res.py         # Minimalist CleanButterflyRes (BC-10E / 10H) module
 │   ├── clean_butterfly_triton_infer.py# 1-kernel fused Triton decode cavity+bank op (99.59% Official speed)
 │   ├── butterfly_cavity_50.py         # Core SO(4) Butterfly Cavity & P0/P1 fused Triton kernels
-│   ├── butterfly_cavity_70.py         # BC-7.0 6-way softmax readout & pre-folded inference kernel
 │   ├── butterfly_cavity_80.py         # BC-8.2 / BC-9.0 Cosine Atom readout & pre-folded inference kernel
 │   ├── self_live_fa2.py               # Exact strict-past + live-diagonal varlen FlashAttention-2 (1x KV share_last)
 │   ├── kernels.py                     # Official LoopRes Triton readout kernel
 │   └── data.py                        # Packed 16K SFT dataset & collator
 ├── minisgl/                           # Mini-SGLang inference engine with fused ButterflyRes, BC-10 & Self-Live
 ├── scripts/
-│   ├── train.py                       # FSDP2 (ZeRO-2) training (incl. split scalar LR groups for BC-10)
-│   ├── eval_official_minisgl.py       # Multi-GPU DP Mini-SGLang 32K 5-Math evaluator & HF<->minisgl parity gate
-│   └── expand_loop_depth.py           # Step-key depth expansion utility for Block AttnRes checkpoints
-├── configs/                           # Reproducible YAML configs for BC-8.2, BC-9.0, and BC-10E/F/H (1.7B & 4B)
-├── figures/                           # Publication-grade 4-panel master figure
-├── results/                           # Sanitized, independently audited JSON results (5-Math, Elastic, Serving, BC-10)
+│   ├── train.py                       # FSDP2 (ZeRO-2) training (split BC-10 LR groups, ${VAR} expansion, safe --resume)
+│   ├── eval_official_minisgl.py       # Multi-GPU DP Mini-SGLang 32K 5-Math/GPQA evaluator, elastic --active-steps & parity gate
+│   ├── expand_loop_depth.py           # Step-key depth expansion utility for Block AttnRes checkpoints (L > L_train)
+│   ├── infer.py                       # Lightweight single-prompt HuggingFace CLI smoke test
+│   ├── download_data.py               # Download LoopRes-Qwen3-SFT JSONL subsets from HuggingFace
+│   ├── prepare_data.py                # Multi-process chat-template tokenization into packed SFT binary shards
+│   └── prepare_benchmarks.py          # Prepare 5-Math (+ optional GPQA-Diamond) benchmark JSONLs
+├── configs/                           # 13 standardized 4-GPU YAML configs (Official, BC-8.2, BC-9.0, BC-10E/H) + eval.yaml
+├── figures/
+│   ├── butterfly_loop_master_20261219.png  # Publication-grade 4-panel master figure
+│   └── plot_master_figure.py          # Portable reproduction script reading results/*.json & archived curves
+├── results/                           # Sanitized, independently audited JSON results (5-Math, GPQA, Elastic, Serving, BC-10)
+├── requirements.txt                   # Pinned Python & CUDA/C++20 dependency manifest for Day-1 cluster bootstrap
 ├── verify_bc82_gates.py               # FP64 autograd, zero cross-doc leakage, FSDP2 & minisgl parity suite (BC-8/9)
-└── verify_bc10_gates.py               # CleanButterflyRes BC-10 unit, autograd & Triton parity verification suite
+└── verify_bc10_gates.py               # CleanButterflyRes BC-10 CPU & CUDA (--gpu) autograd/Triton parity verification suite
 ```
 
 ---
 
-## Quick Start
+## Quick Start & New-Cluster Bootstrap Guide
+
+### 0. Environment & Dependencies
+Requires an NVIDIA GPU with CUDA Toolkit (`nvcc >= 12.4` on `PATH`), a C++20 host compiler (`g++ >= 11` or `clang++ >= 14`, used by `minisgl` / `flashinfer` JIT), `torch>=2.6`, and `transformers>=5.0` (Qwen3 `rope_parameters` v5+ API):
+```bash
+pip install -r requirements.txt
+pip install "flash-attn>=2.7.0" --no-build-isolation
+```
 
 ### 1. Prepare Data & Benchmarks
 ```bash
-python -m scripts.download_data --output data/raw
-python -m scripts.prepare_data --source data/raw/Qwen3-235B-A22B --output data/Qwen3-235B-A22B-16k --max-length 16384
+# Download only the Qwen3-235B-A22B reasoning split and tokenize in parallel (32 workers, offline-safe local tokenizer)
+python -m scripts.download_data --subsets Qwen3-235B-A22B --output data/raw
+python -m scripts.prepare_data \
+  --source data/raw/Qwen3-235B-A22B \
+  --output data/Qwen3-235B-A22B-16k \
+  --tokenizer <MODEL_DIR>/Qwen3-4B-Base \
+  --max-length 16384 \
+  --procs 32
+
+# Download & normalize the 5-Math (+ optional gated GPQA-Diamond) benchmarks
 python -m scripts.prepare_benchmarks --output data/benchmarks
+# Or on air-gapped clusters, extract the pre-packaged 6-benchmark archive from ModelScope (torushy/butterfly-loop):
+# mkdir -p data/benchmarks && tar -xzf archives/benchmarks_canonical_6.tar.gz -C data/benchmarks
 ```
 
-### 2. FSDP2 Training (`BC-9.0` or `CleanButterflyRes BC-10H`, `per_step` or `share_last 1×KV`)
-Edit `<MODEL_DIR>`, `<DATA_DIR>`, and `<OUTPUT_DIR>` in one of the configs in `configs/` (e.g., `configs/bc90_4b_L3_perstep.yaml`, `configs/bc90_4b_L3_sharelast.yaml`, or `configs/bc10h_sharedbank_so4_4b_L3_perstep.yaml`), then launch:
+### 2. FSDP2 Training (`BC-9.0`, `CleanButterflyRes BC-10H`, or `Official`, `per_step` / `share_last 1×KV`)
+Either replace `<MODEL_DIR>`, `<DATA_DIR>`, and `<OUTPUT_DIR>` in a config under `configs/` (e.g., [configs/bc90_4b_L3_perstep.yaml](configs/bc90_4b_L3_perstep.yaml), [configs/bc90_4b_L3_sharelast.yaml](configs/bc90_4b_L3_sharelast.yaml), [configs/bc10h_sharedbank_so4_4b_L3_perstep.yaml](configs/bc10h_sharedbank_so4_4b_L3_perstep.yaml), or [configs/bc10h_sharedbank_so4_4b_L3_sharelast.yaml](configs/bc10h_sharedbank_so4_4b_L3_sharelast.yaml)), or substitute `${MODEL_DIR}` / `${DATA_DIR}` / `${OUTPUT_DIR}` (`scripts/train.py` expands environment variables automatically via `os.path.expandvars`):
 ```bash
 torchrun --nproc_per_node=4 -m scripts.train --config configs/bc90_4b_L3_perstep.yaml
 ```
-Resume from the latest complete checkpoint with `--resume`.
+Resume seamlessly from the latest complete checkpoint (portable across cluster mount-path changes) with `--resume`.
 
 ### 3. Verify Numerical, Triton & Serving Parity Gates
 ```bash
-# CleanButterflyRes BC-10 verification suite
-python verify_bc10_gates.py
+# CleanButterflyRes BC-10 CPU gates (A-D) and full CUDA Triton + share_last gates (A-E)
+CUDA_VISIBLE_DEVICES="" BASE_17B=<MODEL_DIR>/Qwen3-1.7B-Base BASE_4B=<MODEL_DIR>/Qwen3-4B-Base python verify_bc10_gates.py
+BASE_17B=<MODEL_DIR>/Qwen3-1.7B-Base BASE_4B=<MODEL_DIR>/Qwen3-4B-Base python verify_bc10_gates.py --gpu
+
+# BC-8.2 / BC-9.0 FP64 autograd, zero future leakage, 2-GPU FSDP2 & Mini-SGLang CUDA-graph parity suite
+BASE_17B=<MODEL_DIR>/Qwen3-1.7B-Base BASE_4B=<MODEL_DIR>/Qwen3-4B-Base \
+DATA_TRAIN=<DATA_DIR>/Qwen3-235B-A22B-16k/train python verify_bc82_gates.py
 
 # Standalone HF vs Mini-SGLang CUDA-graph parity on any trained checkpoint
 python -m scripts.eval_official_minisgl parity_hf --checkpoint <CKPT_DIR> --ref-pt /tmp/parity_ref.pt
 python -m scripts.eval_official_minisgl parity_minisgl --checkpoint <CKPT_DIR> --ref-pt /tmp/parity_ref.pt --out-json /tmp/parity_out.json
 ```
 
-### 4. Official 32K 5-Math Evaluation (`AIME25, AIME26, AMC23, OlympiadBench, MATH-500`)
+### 4. Official 32K 5-Math, `GPQA-Diamond` OOD & Zero-Edit Elastic Depth Evaluation
 ```bash
+# Full 5-Math evaluation (AIME25, AIME26, AMC23, OlympiadBench, MATH-500; N = 2,774 trajectories)
 LOOPRES_BENCH_DIR=data/benchmarks \
 python -m scripts.eval_official_minisgl eval \
   --checkpoint <CKPT_DIR> \
@@ -192,26 +236,39 @@ python -m scripts.eval_official_minisgl eval \
   --gpus 0 1 2 3 \
   --max-new-tokens 32768 \
   --cache-type naive
+
+# Cross-domain OOD GPQA-Diamond (N = 792) or zero-edit Elastic Depth override (e.g. L = 5 via --active-steps)
+LOOPRES_BENCH_DIR=data/benchmarks \
+python -m scripts.eval_official_minisgl eval \
+  --checkpoint <CKPT_DIR> \
+  --output outputs/eval_bc90_4b_L5 \
+  --benchmarks math500 \
+  --active-steps 5 \
+  --gpus 0 1 2 3 \
+  --cache-type naive
 ```
 
 ---
 
 ## Public Checkpoints (ModelScope)
 
-All 6 verified BF16 checkpoints (ready for HuggingFace `LoopResForCausalLM` and fused `minisgl`) are hosted publicly on ModelScope (`https://modelscope.cn/models/torushy/butterfly-loop`):
+All 7 verified BF16 checkpoints (ready for HuggingFace `LoopResForCausalLM` and fused `minisgl`) are hosted publicly on ModelScope (`https://modelscope.cn/models/torushy/butterfly-loop`):
 
 | Checkpoint Directory | Backbone | KV Mode | Extra Params | Verified Headline Result |
 | --- | --- | :---: | ---: | :---: |
-| **`bc90_4b_L3_perstep_ckpt2000/`** | Qwen3-4B | `per_step` (`72L`) | `+369,341` (`0.54×`) | **55.56% / 51.78%** 5-Math (**`+7.47 pp Str, 6.84σ`**) |
-| **`bc90_4b_L3_sharelast_ckpt2000/`** | Qwen3-4B | `share_last` (`36L 1×KV`) | `+369,341` (`0.54×`) | **52.95% / 48.35%** 5-Math (**`+4.05 pp` vs `2×KV` Off, `0` pre!**) |
+| **`bc90_4b_L3_perstep_ckpt2000/`** | Qwen3-4B | `per_step` (`72L`) | `+369,341` (`0.54×`) | **55.56% / 51.78%** 5-Math (**`+7.47 pp Str, 6.84σ`**) · **29.04%** GPQA Str (`+3.41 pp`) |
+| **`bc90_4b_L3_sharelast_ckpt2000/`** | Qwen3-4B | `share_last` (`36L 1×KV`) | `+369,341` (`0.54×`) | **52.95% / 48.35%** 5-Math (**`+4.05 pp` vs `2×KV` Off, `0` pre!**) · **23.86%** GPQA Str (`+3.28 pp`) |
 | `bc82_4b_L3_perstep_ckpt2000/` | Qwen3-4B | `per_step` (`72L`) | `+368,805` (`0.54×`) | **53.91% / 49.44%** 5-Math (`+5.13 pp Str, 5.07σ`) |
 | `bc90_1.7b_L3_sharelast_ckpt2000/` | Qwen3-1.7B | `share_last` (`28L 1×KV`) | `+279,085` (`0.64×`) | **26.73% / 20.22%** 5-Math (`+3.14 pp` vs Off SL, `0` pre!) |
 | `bc90_1.7b_L3_perstep_ckpt2000/` | Qwen3-1.7B | `per_step` (`56L`) | `+279,087` (`0.64×`) | 25.19% / 17.87% 5-Math *(negative `wrap_carry=True` ablation)* |
+| **`bc10h_1.7b_L3_perstep_ckpt1000/`** | Qwen3-1.7B | `per_step` (`56L`) | **`+33,667` (`12.9×` smaller)** | **Strongest 1.7B `BC-10`**: `-0.00320` CE vs Off (`100%` win, `0%` clip, steps `901..1000`) |
 | **`bc10e_1.7b_L3_perstep_ckpt1000/`** | Qwen3-1.7B | `per_step` (`56L`) | **`+819` (`530×` smaller)** | **`99.59%` Official decode speed** (`8.788 ms/step`, 1-kernel Triton) |
+
+ModelScope also hosts `archives/benchmarks_canonical_6.tar.gz` (all 6 canonical benchmark JSONLs including `GPQA-Diamond.jsonl`) and `archives/training_curves_archive.tar.gz` (sanitized per-step training curves for all 20 runs, used by [figures/plot_master_figure.py](figures/plot_master_figure.py)).
 
 ---
 
 ## Acknowledgements & License
 
 - Built on top of [LoopRes](https://github.com/NUS-HPC-AI-Lab/LoopRes) and [Mini-SGLang](https://github.com/sgl-project/mini-sglang) (see `minisgl/LICENSE`, MIT License).
-- Original ButterflyRes (`BC-5.0`, `BC-7.0`, `BC-8.2`, `BC-9.0`), `CleanButterflyRes` (`BC-10`), Self-Live (`share_last`), and fused Triton kernels are released under the **Apache-2.0 License** ([LICENSE](LICENSE)).
+- Original ButterflyRes (`BC-8.2`, `BC-9.0`), `CleanButterflyRes` (`BC-10`), Self-Live (`share_last`), and fused Triton kernels are released under the **Apache-2.0 License** ([LICENSE](LICENSE)).

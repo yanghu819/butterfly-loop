@@ -23,9 +23,6 @@ class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
-    sampled_logp_cpu: torch.Tensor | None = None
-    topk_ids_cpu: torch.Tensor | None = None
-    topk_logp_cpu: torch.Tensor | None = None
 
 
 class Engine:
@@ -195,24 +192,11 @@ class Engine:
         for req in batch.reqs:
             req.complete_one()
 
-        next_tokens_raw, sampled_logp_gpu, topk_ids_gpu, topk_logp_gpu = self.sampler.sample_with_logp(
-            logits[: batch.size], args
-        )
-        next_tokens_gpu = next_tokens_raw.to(torch.int32)
+        next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
-        sampled_logp_cpu = sampled_logp_gpu.to("cpu", non_blocking=True) if sampled_logp_gpu is not None else None
-        topk_ids_cpu = topk_ids_gpu.to("cpu", non_blocking=True) if topk_ids_gpu is not None else None
-        topk_logp_cpu = topk_logp_gpu.to("cpu", non_blocking=True) if topk_logp_gpu is not None else None
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
-        return ForwardOutput(
-            next_tokens_gpu,
-            next_tokens_cpu,
-            copy_done_event,
-            sampled_logp_cpu,
-            topk_ids_cpu,
-            topk_logp_cpu,
-        )
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
 
     def _keep_prefill_logits(self, batch: Batch, logits: torch.Tensor) -> torch.Tensor:
         """Keep each request's rows of `logits`, every prefill position's, and return each request's last."""

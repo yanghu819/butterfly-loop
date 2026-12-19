@@ -1,17 +1,16 @@
-"""Unified Official NUS LoopRes + Pure Self-Live (1x KV) Evaluator, Parity Gate & Dual-Budget minisgl Bench.
+"""Unified Official NUS LoopRes + ButterflyRes + Self-Live (1x KV) Evaluator, Parity Gate & Serving Bench.
 
-Strictly matches Official `NUS-HPC-AI-Lab/LoopRes` (`configs/eval.yaml`, `scripts/tasks/_math_template_yaml`,
-`scripts/tasks/utils.py`, and `minisgl`):
+Matches the official `NUS-HPC-AI-Lab/LoopRes` evaluation protocol:
   - Exact official prompt: `f"{problem.strip()}\\n\\nPlease reason step by step, and put your final answer within \\\\boxed{}."`
   - Exact official Qwen3 thinking chat template (`enable_thinking=True`, `add_generation_prompt=True`)
   - Exact official sampling: `temperature=0.6, top_p=0.95, top_k=20, max_tokens=32768`, deterministic per-(doc, sample) seeds
-  - Exact official math grader (`math_verify` verbatim from `scripts/tasks/utils.py`) + Strict post-`</think>` Pass@1
-  - Exact `minisgl` physical KV layer count (`kv_cache._num_layers`), KV pool token capacity, and real preemption tracking!
+  - Exact official math grader (`math_verify`) + Strict post-`</think>` Pass@1
+  - Exact `minisgl` physical KV layer count (`kv_cache._num_layers`), KV pool token capacity, and preemption tracking
 
 Subcommands:
-  1. `parity`: HF (uncached + cached) vs `minisgl` (naive + radix) prefill logits & 64-step greedy decode parity + 1x KV assert.
-  2. `eval`:   8-GPU Data-Parallel `minisgl` full official 5-Math (+ optional GPQA) evaluation with raw JSONL artifacts.
-  3. `bench`:  Single-GPU strict HBM-cap (`24 GiB` / `80 GiB` / full) `minisgl` 32K continuous-batching throughput bench on MATH-500.
+  1. `parity_hf` / `parity_minisgl`: HF (uncached + cached) vs `minisgl` (naive + radix) prefill & greedy decode parity.
+  2. `eval`:  Multi-GPU Data-Parallel `minisgl` official 5-Math (+ optional GPQA-Diamond) evaluation with raw JSONL artifacts.
+  3. `bench`: Single-GPU HBM-cap (`24 GiB` / `80 GiB` / full) `minisgl` 32K continuous-batching throughput bench on MATH-500.
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -42,14 +40,14 @@ OFFICIAL_BENCHMARKS: dict[str, tuple[str, int]] = {
 
 def format_official_prompt(tokenizer, row: dict[str, Any], bench: str) -> str:
     if bench == "gpqa_diamond":
-        q = str(row.get("question", row.get("problem", ""))).strip()
+        q = str(row.get("question") or row.get("problem") or "").strip()
         if "choices" in row and isinstance(row["choices"], list) and "A)" not in q and "(A)" not in q:
             letters = ["A", "B", "C", "D"]
             ch_txt = "\n".join(f"{l}) {c}" for l, c in zip(letters, row["choices"]))
             q = f"{q}\n\n{ch_txt}"
         user_msg = f"{q}\n\nPlease reason step by step, and put your final choice letter (A, B, C, or D) within \\boxed{{}}."
     else:
-        prob = str(row["problem"]).strip()
+        prob = str(row.get("problem") or row.get("question") or "").strip()
         user_msg = f"{prob}\n\nPlease reason step by step, and put your final answer within \\boxed{{}}."
     return tokenizer.apply_chat_template(
         [{"role": "user", "content": user_msg}],
@@ -128,9 +126,13 @@ def _det_seed(bench: str, doc_idx: int, sample_idx: int, base_seed: int = 42) ->
 
 
 def _cap_to_memory_ratio(cap_gib: float) -> tuple[float, float]:
-    # Query total GPU memory via nvidia-smi so torch.cuda.is_initialized() stays False before minisgl Engine.__init__!
+    # Query total GPU memory via nvidia-smi (honoring CUDA_VISIBLE_DEVICES) so torch.cuda.is_initialized()
+    # stays False before minisgl Engine.__init__!
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    first_gpu = cvd.split(",")[0].strip() if cvd else ""
+    gpu_arg = ["-i", first_gpu] if first_gpu else []
     out = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], text=True
+        ["nvidia-smi", *gpu_arg, "--query-gpu=memory.total", "--format=csv,noheader,nounits"], text=True
     ).strip().splitlines()[0]
     total_gib = float(out.strip()) / 1024.0
     if cap_gib <= 0 or cap_gib >= total_gib * 0.92:
@@ -140,8 +142,30 @@ def _cap_to_memory_ratio(cap_gib: float) -> tuple[float, float]:
     return round(ratio, 4), total_gib
 
 
+def _prewarm_minisgl_jit(checkpoint: str, gpu: int, cache_type: str) -> None:
+    """Compile minisgl's tvm_ffi store/index(/radix) kernels once before spawning multi-GPU workers."""
+    code = (
+        "import sys; "
+        "from minisgl.models.config import ModelConfig; "
+        "from minisgl.utils import cached_load_hf_config; "
+        "from minisgl.kernel.store import _jit_store_module; "
+        "from minisgl.kernel.index import _jit_index_module; "
+        "mc = ModelConfig.from_hf(cached_load_hf_config(sys.argv[1])); "
+        "_jit_store_module(mc.num_kv_heads * mc.head_dim * 2); "
+        "es = mc.hidden_size * 2; "
+        "ns = 4 if es % 2048 == 0 else (2 if es % 1024 == 0 else 1); "
+        "_jit_index_module(es, num_splits=ns); "
+        + ("from minisgl.kernel.radix import _load_radix_module; _load_radix_module()" if cache_type == "radix" else "")
+    )
+    env = os.environ | {
+        "CUDA_VISIBLE_DEVICES": str(gpu),
+        "PYTHONPATH": REPO_ROOT + (":" + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""),
+    }
+    subprocess.run([sys.executable, "-c", code, str(checkpoint)], env=env, check=True)
+
+
 # ---------------------------------------------------------------------------
-# Subcommand 1: Worker for 8-GPU DP `eval`
+# Subcommand 1: Worker for Multi-GPU DP `eval`
 # ---------------------------------------------------------------------------
 def cmd_eval_worker(args: argparse.Namespace) -> None:
     import torch
@@ -228,7 +252,7 @@ def cmd_eval_worker(args: argparse.Namespace) -> None:
                 "seed": jb["seed"],
                 "prompt_len": len(jb["prompt_ids"]),
                 "gen_len": len(toks),
-                "truncated": int(len(jb["prompt_ids"]) + len(toks) >= args.max_new_tokens - 1),
+                "truncated": int(not out["finished_by_eos"]),
                 "has_think_close": has_close,
                 "official_correct": off_ok,
                 "strict_correct": strict_ok,
@@ -250,13 +274,19 @@ def cmd_eval_worker(args: argparse.Namespace) -> None:
         "gpu_total_gib": round(total_gib, 2),
     }
     (out_dir / f"meta_rank{args.dp_rank}.json").write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"[rank {args.dp_rank}] done {len(my_jobs)} trajs in {wall_s:.1f}s ({meta['tok_per_s']} tok/s, kv_layers={kv_layers}, kv_pool={kv_pool_tokens}, pre={preemptions})", flush=True)
+    print(
+        f"[rank {args.dp_rank}] done {len(my_jobs)} trajs in {wall_s:.1f}s "
+        f"({meta['tok_per_s']} tok/s, kv_layers={kv_layers}, kv_pool={kv_pool_tokens}, pre={preemptions})",
+        flush=True,
+    )
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
     gpus = args.gpus
+    if len(gpus) > 1:
+        _prewarm_minisgl_jit(str(args.checkpoint), gpus[0], args.cache_type)
     procs = []
     t_all = time.perf_counter()
     for rank, gpu in enumerate(gpus):
@@ -290,12 +320,17 @@ def cmd_eval(args: argparse.Namespace) -> None:
             str(args.cap_gib),
             "--max-running-req",
             str(args.max_running_req),
+            "--active-steps",
+            str(args.active_steps),
             "--dp-rank",
             str(rank),
             "--dp-world",
             str(len(gpus)),
         ]
-        env = os.environ | {"CUDA_VISIBLE_DEVICES": str(gpu), "PYTHONPATH": REPO_ROOT + (":" + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")}
+        env = os.environ | {
+            "CUDA_VISIBLE_DEVICES": str(gpu),
+            "PYTHONPATH": REPO_ROOT + (":" + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""),
+        }
         log_f = (out_dir / f"worker_gpu{gpu}.log").open("w")
         procs.append((gpu, subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT), log_f))
 
@@ -316,7 +351,11 @@ def cmd_eval(args: argparse.Namespace) -> None:
             for line in p.open(encoding="utf-8"):
                 if line.strip():
                     all_rows.append(json.loads(line))
-    metas = [json.loads((out_dir / f"meta_rank{r}.json").read_text()) for r in range(len(gpus)) if (out_dir / f"meta_rank{r}.json").exists()]
+    metas = [
+        json.loads((out_dir / f"meta_rank{r}.json").read_text())
+        for r in range(len(gpus))
+        if (out_dir / f"meta_rank{r}.json").exists()
+    ]
 
     # Split per-benchmark raw files and compute exact summary
     by_bench: dict[str, list[dict[str, Any]]] = {}
@@ -362,6 +401,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
     summary = {
         "checkpoint": str(args.checkpoint),
         "tag": args.tag or Path(args.checkpoint).name,
+        "active_steps": args.active_steps or None,
         "cache_type": args.cache_type,
         "max_new_tokens": args.max_new_tokens,
         "temperature": args.temperature,
@@ -435,10 +475,10 @@ def cmd_bench(args: argparse.Namespace) -> None:
 
     mv_objs = _get_math_verify_objects()
     tot_tok = off_c = str_c = unclosed = trunc = 0
-    for r, p_ids, o in zip(rows, prompts_ids, outs):
+    for r, o in zip(rows, outs):
         toks = o["token_ids"]
         tot_tok += len(toks)
-        trunc += int(len(p_ids) + len(toks) >= args.max_new_tokens - 1)
+        trunc += int(not o["finished_by_eos"])
         o_ok, s_ok, hc = grade_reply(r, str(o["text"]), "math500", mv_objs=mv_objs)
         off_c += o_ok
         str_c += s_ok
@@ -448,6 +488,7 @@ def cmd_bench(args: argparse.Namespace) -> None:
     res = {
         "checkpoint": str(args.checkpoint),
         "tag": args.tag or Path(args.checkpoint).name,
+        "active_steps": args.active_steps or None,
         "cap_gib": args.cap_gib,
         "memory_ratio": mem_ratio,
         "gpu_total_gib": round(total_gib, 2),
@@ -479,12 +520,15 @@ def cmd_bench(args: argparse.Namespace) -> None:
 # Subcommand 3: End-to-End Parity Gate (HF Cached + Uncached vs minisgl naive & radix)
 # ---------------------------------------------------------------------------
 def cmd_parity_hf(args: argparse.Namespace) -> None:
-    """Runs inside `/usr/bin/python3` (has flash_attn) to generate HF reference logits & 64-step greedy replies."""
+    """Runs with `python3` to generate HF reference prefill logits & greedy replies."""
     import torch
     import loopres  # noqa: F401
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     model = AutoModelForCausalLM.from_pretrained(args.checkpoint, dtype="auto").cuda().eval()
+    active_steps = args.active_steps or int(os.environ.get("LOOPRES_ACTIVE_STEPS", "0") or 0)
+    if active_steps > 0 and hasattr(model, "model"):
+        model.model._active_steps = active_steps
     tok = AutoTokenizer.from_pretrained(args.checkpoint)
     tok.clean_up_tokenization_spaces = False
     rows = [json.loads(line) for line in (BENCH_DIR / "MATH-500.jsonl").open(encoding="utf-8") if line.strip()][: args.n_prompts]
@@ -492,40 +536,41 @@ def cmd_parity_hf(args: argparse.Namespace) -> None:
 
     vocab = tok.get_vocab()
     stops = {tok.eos_token_id, *(vocab[t] for t in ["<|im_end|>", "<|endoftext|>"] if t in vocab)}
-    replies, prefill_top_ids, prefill_top_vals, decode_logits = [], [], [], []
+    replies, prefill_top_ids, prefill_top_vals = [], [], []
+    kv_layers_hf = 0
     with torch.no_grad():
         for p_ids in prompts:
             inp = torch.tensor([p_ids], device="cuda")
             out = model(inp, use_cache=True)
             past = out.past_key_values
             kv_layers_hf = len(past.layers) if hasattr(past, "layers") else len(past)
-            # Check prefill logits
-            p_logits = out.logits[0].float().cpu()
-            # Also check cached step-by-step greedy decode
-            gen = []
-            d_lgs = []
+            # Cached step-by-step greedy decode
+            gen: list[int] = []
             next_tok = int(out.logits[0, -1].argmax())
             for _ in range(args.reply_len):
-                d_lgs.append(out.logits[0, -1].float().cpu())
                 if next_tok in stops:
                     break
                 gen.append(next_tok)
                 out = model(torch.tensor([[next_tok]], device="cuda"), past_key_values=past, use_cache=True)
                 past = out.past_key_values
                 next_tok = int(out.logits[0, -1].argmax())
-            # Full sequence uncached logits for prefill score check
-            full_ids = torch.tensor([p_ids + gen], device="cuda")
-            full_lg = model(full_ids, use_cache=False).logits[0, len(p_ids) - 1 : -1].float().cpu()
-            tv, ti = full_lg.topk(20)
+            # Full sequence uncached logits for prefill score check (guarded for len(gen) == 0)
+            if gen:
+                full_ids = torch.tensor([p_ids + gen], device="cuda")
+                full_lg = model(full_ids, use_cache=False).logits[0, len(p_ids) - 1 : -1].float().cpu()
+                tv, ti = full_lg.topk(20)
+            else:
+                tv = torch.empty((0, 20), dtype=torch.float32)
+                ti = torch.empty((0, 20), dtype=torch.int64)
             replies.append(gen)
             prefill_top_ids.append(ti)
             prefill_top_vals.append(tv)
-            decode_logits.append(torch.stack(d_lgs) if d_lgs else torch.empty(0))
 
     torch.save(
         {
             "checkpoint": str(args.checkpoint),
             "kv_mode": getattr(model.config, "kv_mode", "per_step"),
+            "active_steps": active_steps or int(getattr(model.config, "steps", 1)),
             "base_layers": int(model.config.num_hidden_layers),
             "hf_cache_layers": int(kv_layers_hf),
             "prompts": prompts,
@@ -535,11 +580,15 @@ def cmd_parity_hf(args: argparse.Namespace) -> None:
         },
         args.ref_pt,
     )
-    print(f"[PARITY HF REF SAVED] kv_mode={getattr(model.config, 'kv_mode', 'per_step')} hf_cache_layers={kv_layers_hf} n_prompts={len(prompts)}", flush=True)
+    print(
+        f"[PARITY HF REF SAVED] kv_mode={getattr(model.config, 'kv_mode', 'per_step')} "
+        f"hf_cache_layers={kv_layers_hf} n_prompts={len(prompts)}",
+        flush=True,
+    )
 
 
 def cmd_parity_minisgl(args: argparse.Namespace) -> None:
-    """Runs inside a Python environment with flashinfer & minisgl installed to check naive/radix vs HF reference."""
+    """Runs with `python3` (flashinfer & minisgl installed) to check naive/radix vs HF reference."""
     import torch
     from minisgl.core import SamplingParams
     from minisgl.llm import LLM
@@ -558,14 +607,17 @@ def cmd_parity_minisgl(args: argparse.Namespace) -> None:
     diffs = []
     if ctype == "naive":
         for p, r, lg, ids, vals in zip(ref["prompts"], ref["replies"], llm.score(seqs), ref["ids"], ref["values"]):
+            if not r:
+                continue
             lg = lg[len(p) - 1 : len(p) - 1 + len(r)]
             same = lg.argmax(-1) == ids[:, 0]
             agree += int(same.sum().item())
             total += len(r)
             diffs.append((lg.gather(-1, ids) - vals).abs())
-    diffs_t = torch.cat(diffs) if diffs else torch.zeros(1)
+    diffs_t = torch.cat(diffs) if diffs else torch.empty(0)
+    has_diffs = ctype == "naive" and diffs_t.numel() > 0
 
-    # 2. Greedy decode parity (tests both fresh prefill + radix prefix hit + 1x in-place decode overwrite!)
+    # 2. Greedy decode parity (tests fresh prefill + radix prefix hit + 1x in-place decode overwrite)
     outs = llm.generate(ref["prompts"], SamplingParams(temperature=0.0, max_tokens=args.reply_len))
     mgl_replies = [o["token_ids"] for o in outs]
     exact_prefix = []
@@ -581,12 +633,13 @@ def cmd_parity_minisgl(args: argparse.Namespace) -> None:
     res = {
         "cache_type": ctype,
         "kv_mode": ref["kv_mode"],
+        "active_steps": ref.get("active_steps"),
         "kv_layers": kv_layers,
         "expected_layers": expected_layers,
         "kv_pool_tokens": kv_pool_tokens,
         "prefill_top1_agree": f"{agree}/{total}" if ctype == "naive" else "n/a (radix skips shared prefix)",
-        "prefill_top20_mae": round(float(diffs_t.mean().item()), 4) if ctype == "naive" else None,
-        "prefill_top20_max": round(float(diffs_t.max().item()), 4) if ctype == "naive" else None,
+        "prefill_top20_mae": round(float(diffs_t.mean().item()), 4) if has_diffs else (0.0 if ctype == "naive" else None),
+        "prefill_top20_max": round(float(diffs_t.max().item()), 4) if has_diffs else (0.0 if ctype == "naive" else None),
         "greedy_exact_prefix_per_prompt": exact_prefix,
         "greedy_token_match_pct": round(100.0 * exact_toks / max(1, tot_toks), 2),
     }
@@ -598,7 +651,7 @@ def cmd_parity_minisgl(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     for name in ("eval", "eval_worker"):
@@ -618,6 +671,7 @@ def main() -> None:
         sp.add_argument("--cache-type", default="naive", choices=["naive", "radix"])
         sp.add_argument("--cap-gib", type=float, default=0.0)
         sp.add_argument("--max-running-req", type=int, default=48)
+        sp.add_argument("--active-steps", type=int, default=0, help="Override loop depth L via LOOPRES_ACTIVE_STEPS.")
         if name == "eval_worker":
             sp.add_argument("--dp-rank", type=int, required=True)
             sp.add_argument("--dp-world", type=int, required=True)
@@ -635,12 +689,14 @@ def main() -> None:
     sb.add_argument("--seed", type=int, default=42)
     sb.add_argument("--limit", type=int, default=500)
     sb.add_argument("--max-running-req", type=int, default=256)
+    sb.add_argument("--active-steps", type=int, default=0, help="Override loop depth L via LOOPRES_ACTIVE_STEPS.")
 
     shf = sub.add_parser("parity_hf")
     shf.add_argument("--checkpoint", required=True)
     shf.add_argument("--ref-pt", required=True)
     shf.add_argument("--n-prompts", type=int, default=6)
     shf.add_argument("--reply-len", type=int, default=64)
+    shf.add_argument("--active-steps", type=int, default=0, help="Override loop depth L via LOOPRES_ACTIVE_STEPS.")
 
     smg = sub.add_parser("parity_minisgl")
     smg.add_argument("--checkpoint", required=True)
@@ -648,8 +704,11 @@ def main() -> None:
     smg.add_argument("--out-json", required=True)
     smg.add_argument("--cache-type", default="naive", choices=["naive", "radix"])
     smg.add_argument("--reply-len", type=int, default=64)
+    smg.add_argument("--active-steps", type=int, default=0, help="Override loop depth L via LOOPRES_ACTIVE_STEPS.")
 
     args = p.parse_args()
+    if getattr(args, "active_steps", 0) and args.active_steps > 0:
+        os.environ["LOOPRES_ACTIVE_STEPS"] = str(args.active_steps)
     {
         "eval": cmd_eval,
         "eval_worker": cmd_eval_worker,

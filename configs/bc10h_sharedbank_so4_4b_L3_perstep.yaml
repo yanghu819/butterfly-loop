@@ -32,6 +32,7 @@ training:
   gradient_accumulation_steps: 4
   learning_rate: 1.0e-5
   clean_butterfly_cavity_lr: 6.0e-4
+  # 400-step 4B scaling diagnostic: read_lr: 6.0e-3 kept coda_replace slow (~0.089) after step 360 -> test 1.2e-2 on next cluster.
   clean_butterfly_read_lr: 6.0e-3
   adam_beta1: 0.9
   adam_beta2: 0.95
@@ -42,6 +43,6 @@ training:
   lr_scheduler_kwargs:
     min_lr_rate: 0.1
   gradient_checkpointing: true
-  save_steps: 400
-  skip_optimizer_save: true
-  stop_at_step: 400
+  save_steps: 1000
+  skip_optimizer_save: false
+  # stop_at_step: 1000  # optional early stop

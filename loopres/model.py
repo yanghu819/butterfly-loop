@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import inspect
 import math
+import os
 from typing import Any
 
 import torch
@@ -42,19 +43,11 @@ from transformers.models.qwen3.modeling_qwen3 import (
 _CCM_CACHE_KW = "cache" if "cache" in inspect.signature(create_causal_mask).parameters else "past_key_values"
 _ATTN_CACHE_KW = "cache" if "cache" in inspect.signature(Qwen3Attention.forward).parameters else "past_key_values"
 
-from loopres.kernels import loopres_read
 from loopres.butterfly_cavity_50 import ButterflyCavity50Block
-from loopres.butterfly_cavity_70 import (
-    ButterflyCavity70PureBlock,
-    bc70_build_bank,
-    bc70_sm6_coda,
-    bc70_sm6_sublayer,
-    make_bc7_k_slots,
-)
 from loopres.butterfly_cavity_80 import (
     bc80_build_bank,
-    bc80_read_coda,
-    bc80_read_sublayer,
+    bc80_cos_sm6_coda,
+    bc80_cos_sm6_sublayer,
     make_bc8_k_slots,
 )
 from loopres.clean_butterfly_res import (
@@ -63,6 +56,7 @@ from loopres.clean_butterfly_res import (
     clean_butterfly_build_bank,
     clean_butterfly_read,
 )
+from loopres.kernels import loopres_read
 from loopres.self_live_fa2 import PackedDocMeta, build_packed_doc_meta, self_live_varlen_fa2
 
 
@@ -78,13 +72,20 @@ class _StatsSink:
         self.items.append(item)
 
 
-def _bc9_step_phase(step: int, steps: int) -> tuple[float, float]:
-    """Zero-mean orthogonal quadratic step-phase basis on normalized depth phi = step / (L - 1) in [0, 1]."""
-    if steps <= 1:
-        return 0.0, 0.0
-    phi = float(step) / float(steps - 1)
-    d = phi - 0.5
-    return d, d * d - (1.0 / 6.0)
+def _clone_dynamic_cache(cache: DynamicCache) -> DynamicCache:
+    """Autograd-safe shallow clone of `DynamicCache` across transformers v4/v5."""
+    cloned = DynamicCache()
+    if hasattr(cache, "layers"):
+        for idx, lyr in enumerate(cache.layers):
+            k = getattr(lyr, "keys", None)
+            v = getattr(lyr, "values", None)
+            if k is not None and v is not None and k.numel() > 0:
+                cloned.update(k.clone(), v.clone(), idx)
+    elif hasattr(cache, "key_cache"):
+        for idx, (k, v) in enumerate(zip(cache.key_cache, cache.value_cache)):
+            if k is not None and v is not None and k.numel() > 0:
+                cloned.update(k.clone(), v.clone(), idx)
+    return cloned
 
 
 class LoopResConfig(Qwen3Config):
@@ -101,18 +102,14 @@ class LoopResConfig(Qwen3Config):
         kv_mode: str = "per_step",
         residual_mode: str = "attn_res",
         macro_blocks: int = 7,
-        bc4_groups: int = 16,
-        bc4_init_theta: float = 0.39269908169872414,
-        bc4_init_gamma: float = 0.88,
+        bc4_groups: int = 1,
+        bc4_init_theta: float = math.pi / 8.0,
+        bc4_init_gamma: float = 0.90,
         bc4_init_read: float = 0.05,
         bc4_no_rot: bool = False,
-        bc4_no_damp: bool = False,
-        bc4_no_channel: bool = False,
-        bc4_softmax_read: bool = False,
         bc50_norm_p: float = 0.50,
         bc7_bh_init: float = 3.0,
-        bc8_cosine_read: bool = False,
-        bc8_mudd_q: bool = True,
+        bc8_cosine_read: bool = True,
         bc8_macro_blocks: int = 0,
         bc8_depth_bias: bool = False,
         bc8_depth_bias_scale: float = 0.0,
@@ -138,18 +135,27 @@ class LoopResConfig(Qwen3Config):
             raise ValueError("attn_res_blocks must be positive and divide the core layers")
         if kv_mode not in ("per_step", "share_last"):
             raise ValueError(f"Unsupported kv_mode={kv_mode!r}; expected 'per_step' or 'share_last'")
-        _bc_modes = (
-            "butterfly_cavity_bc50",
-            "butterfly_cavity_bc70", "butterfly_cavity_bc70_pure",
-            "butterfly_cavity_bc80",
-            "clean_butterfly_res",
-        )
-        if residual_mode not in ("attn_res", *_bc_modes):
+        if residual_mode not in ("attn_res", "butterfly_cavity_bc80", "clean_butterfly_res"):
             raise ValueError(f"Unsupported residual_mode={residual_mode!r}")
-        if residual_mode in _bc_modes and residual_mode != "butterfly_cavity_bc80" and (last - first) % macro_blocks:
-            raise ValueError("macro_blocks must divide core layers")
+        if residual_mode == "clean_butterfly_res" and (int(macro_blocks) < 1 or (last - first) % int(macro_blocks)):
+            raise ValueError("macro_blocks must be positive and divide core layers")
         if residual_mode == "butterfly_cavity_bc80" and int(bc8_macro_blocks) > 0 and (last - first) % int(bc8_macro_blocks):
             raise ValueError("bc8_macro_blocks must divide core layers")
+
+        _legacy_mudd_q = bool(kwargs.pop("bc8_mudd_q", False))
+        for _legacy_key in ("bc4_no_damp", "bc4_no_channel", "bc4_softmax_read"):
+            kwargs.pop(_legacy_key, None)
+        if residual_mode == "butterfly_cavity_bc80":
+            if not bool(bc8_cosine_read):
+                raise ValueError("butterfly_cavity_bc80 requires bc8_cosine_read=True")
+            if _legacy_mudd_q:
+                raise ValueError("butterfly_cavity_bc80 no longer supports bc8_mudd_q=True")
+
+        if int(clean_butterfly_slots) != 4:
+            raise ValueError(f"clean_butterfly_slots must be 4, got {clean_butterfly_slots}")
+        if bool(clean_butterfly_unified_read):
+            raise ValueError("clean_butterfly_unified_read=True is no longer supported")
+
         self.steps = int(steps)
         self.loop_layers = list(loop_layers)
         self.attn_res_blocks = int(attn_res_blocks)
@@ -162,22 +168,16 @@ class LoopResConfig(Qwen3Config):
         self.bc4_init_gamma = float(bc4_init_gamma)
         self.bc4_init_read = float(bc4_init_read)
         self.bc4_no_rot = bool(bc4_no_rot)
-        self.bc4_no_damp = bool(bc4_no_damp)
-        self.bc4_no_channel = bool(bc4_no_channel)
-        self.bc4_softmax_read = bool(bc4_softmax_read)
         self.bc50_norm_p = float(bc50_norm_p)
         self.bc7_bh_init = float(bc7_bh_init)
-        self.bc8_cosine_read = bool(bc8_cosine_read)
-        self.bc8_mudd_q = bool(bc8_mudd_q)
+        self.bc8_cosine_read = True
         self.bc8_macro_blocks = int(bc8_macro_blocks)
         self.bc8_depth_bias = bool(bc8_depth_bias)
         self.bc8_depth_bias_scale = float(bc8_depth_bias_scale)
         self.bc9_step_phase = bool(bc9_step_phase)
         self.bc9_wrap_carry = bool(bc9_wrap_carry)
-        if int(clean_butterfly_slots) not in (2, 4):
-            raise ValueError(f"clean_butterfly_slots must be 2 or 4, got {clean_butterfly_slots}")
-        self.clean_butterfly_slots = int(clean_butterfly_slots)
-        self.clean_butterfly_unified_read = bool(clean_butterfly_unified_read)
+        self.clean_butterfly_slots = 4
+        self.clean_butterfly_unified_read = False
         self.clean_butterfly_dynamic_y = bool(clean_butterfly_dynamic_y)
         self.clean_butterfly_geo_gate = bool(clean_butterfly_geo_gate)
         self.clean_butterfly_shared_bank_gate = bool(clean_butterfly_shared_bank_gate)
@@ -209,18 +209,18 @@ class LoopLayer(Qwen3DecoderLayer):
         capture_kv: bool,
         overwrite_cache: bool,
         extra_kwargs: dict[str, Any],
-        normed_q: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         attn = self.self_attn
-        x_q = normed_x if normed_q is None else normed_q
-        input_shape = x_q.shape[:-1]
+        input_shape = normed_x.shape[:-1]
         hidden_shape = (*input_shape, -1, attn.head_dim)
 
-        q = attn.q_norm(attn.q_proj(x_q).view(hidden_shape)).transpose(1, 2)  # [B, Hq, S, D]
+        q = attn.q_norm(attn.q_proj(normed_x).view(hidden_shape)).transpose(1, 2)  # [B, Hq, S, D]
         k = attn.k_norm(attn.k_proj(normed_x).view(hidden_shape)).transpose(1, 2)  # [B, Hkv, S, D]
         v = attn.v_proj(normed_x).view(hidden_shape).transpose(1, 2)  # [B, Hkv, S, D]
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        if q.dtype != v.dtype:
+            q, k = q.to(v.dtype), k.to(v.dtype)
 
         captured: tuple[torch.Tensor, torch.Tensor] | None = (
             (k.transpose(1, 2).detach(), v.transpose(1, 2).detach()) if capture_kv else None
@@ -278,16 +278,9 @@ class LoopLayer(Qwen3DecoderLayer):
         capture_kv: bool = False,
         overwrite_cache: bool = False,
         s_hat: torch.Tensor | None = None,
-        bc7_k_slots: torch.Tensor | None = None,
-        bc7_bh_init: float = 3.0,
-        bc7_attn_stats: list | None = None,
-        bc7_mlp_stats: list | None = None,
         bc8_k_slots: torch.Tensor | None = None,
-        bc8_bh_init: float = 4.0,
-        bc8_cosine_read: bool = False,
-        bc8_mudd_q: bool = False,
-        bc8_q_stats: Any = None,
-        bc8_kv_stats: Any = None,
+        bc8_bh_init: float = 3.0,
+        bc8_attn_stats: Any = None,
         bc8_mlp_stats: Any = None,
         bc9_step_psi1: float = 0.0,
         bc9_step_psi2: float = 0.0,
@@ -305,7 +298,6 @@ class LoopLayer(Qwen3DecoderLayer):
             pairs = [*sources] if hidden_states is None else [*sources, (hidden_states, update_key)]
             read = loopres_read(pairs, self.attn_loop_key[step], self.attn_content_key[step], self.attn_content_norm)
 
-        normed_q = None
         if s_hat is not None and bc10_read:
             _acc_dt = torch.float64 if read.dtype == torch.float64 else torch.float32
             _p_attn = (
@@ -319,49 +311,22 @@ class LoopLayer(Qwen3DecoderLayer):
             )
         elif s_hat is not None and bc8_k_slots is not None:
             _acc_dt = torch.float64 if read.dtype == torch.float64 else torch.float32
-            _has_sp = (bc9_read_scale != 0.0) and hasattr(self, "bc9_mlp_step")
-            if bc8_mudd_q:
-                _q_pb = (
-                    bc9_read_scale * (bc9_step_psi1 * self.bc9_q_step[0].to(_acc_dt) + bc9_step_psi2 * self.bc9_q_step[1].to(_acc_dt))
-                    if _has_sp else None
-                )
-                _kv_pb = (
-                    bc9_read_scale * (bc9_step_psi1 * self.bc9_kv_step[0].to(_acc_dt) + bc9_step_psi2 * self.bc9_kv_step[1].to(_acc_dt))
-                    if _has_sp else None
-                )
-                normed_q = bc80_read_sublayer(
-                    read, s_hat, self.bc8_q_p, getattr(self, "bc8_q_q", None), bc8_k_slots,
-                    self.input_layernorm.weight, cosine_read=bc8_cosine_read, b_h_init=bc8_bh_init,
-                    eps=self.input_layernorm.variance_epsilon, stats_out=bc8_q_stats,
-                    proj_bias=_q_pb,
-                )
-                normed_read = bc80_read_sublayer(
-                    read, s_hat, self.bc8_kv_p, getattr(self, "bc8_kv_q", None), bc8_k_slots,
-                    self.input_layernorm.weight, cosine_read=bc8_cosine_read, b_h_init=bc8_bh_init,
-                    eps=self.input_layernorm.variance_epsilon, stats_out=bc8_kv_stats,
-                    proj_bias=_kv_pb,
-                )
-            else:
-                _attn_pb = (
-                    bc9_read_scale * (bc9_step_psi1 * self.bc9_attn_step[0].to(_acc_dt) + bc9_step_psi2 * self.bc9_attn_step[1].to(_acc_dt))
-                    if _has_sp else None
-                )
-                normed_read = bc80_read_sublayer(
-                    read, s_hat, self.bc8_attn_p, getattr(self, "bc8_attn_q", None), bc8_k_slots,
-                    self.input_layernorm.weight, cosine_read=bc8_cosine_read, b_h_init=bc8_bh_init,
-                    eps=self.input_layernorm.variance_epsilon, stats_out=bc8_kv_stats,
-                    proj_bias=_attn_pb,
-                )
-        elif s_hat is not None and bc7_k_slots is not None:
-            normed_read = bc70_sm6_sublayer(
-                read, s_hat, self.bc7_attn_p, self.bc7_attn_q, bc7_k_slots,
-                self.input_layernorm.weight, b_h_init=bc7_bh_init,
-                eps=self.input_layernorm.variance_epsilon, stats_out=bc7_attn_stats,
+            _has_sp = (bc9_read_scale != 0.0) and hasattr(self, "bc9_attn_step")
+            _attn_pb = (
+                bc9_read_scale * (bc9_step_psi1 * self.bc9_attn_step[0].to(_acc_dt) + bc9_step_psi2 * self.bc9_attn_step[1].to(_acc_dt))
+                if _has_sp else None
+            )
+            normed_read = bc80_cos_sm6_sublayer(
+                read, s_hat, self.bc8_attn_p, bc8_k_slots,
+                self.input_layernorm.weight, b_h_init=bc8_bh_init,
+                eps=self.input_layernorm.variance_epsilon, stats_out=bc8_attn_stats,
+                proj_bias=_attn_pb,
             )
         else:
             normed_read = self.input_layernorm(read)
+
         captured = None
-        if normed_q is not None or past_k is not None or capture_kv or overwrite_cache:
+        if past_k is not None or capture_kv or overwrite_cache:
             extra_kw = {
                 k: v
                 for k, v in attention.items()
@@ -378,7 +343,6 @@ class LoopLayer(Qwen3DecoderLayer):
                 capture_kv=capture_kv,
                 overwrite_cache=overwrite_cache,
                 extra_kwargs=extra_kw,
-                normed_q=normed_q,
             )
         else:
             update = self.self_attn(hidden_states=normed_read, **attention)[0]
@@ -407,18 +371,11 @@ class LoopLayer(Qwen3DecoderLayer):
                 bc9_read_scale * (bc9_step_psi1 * self.bc9_mlp_step[0].to(_mlp_acc_dt) + bc9_step_psi2 * self.bc9_mlp_step[1].to(_mlp_acc_dt))
                 if ((bc9_read_scale != 0.0) and hasattr(self, "bc9_mlp_step")) else None
             )
-            normed_mlp = bc80_read_sublayer(
-                read, s_hat, self.bc8_mlp_p, getattr(self, "bc8_mlp_q", None), bc8_k_slots,
-                self.post_attention_layernorm.weight, cosine_read=bc8_cosine_read, b_h_init=bc8_bh_init,
+            normed_mlp = bc80_cos_sm6_sublayer(
+                read, s_hat, self.bc8_mlp_p, bc8_k_slots,
+                self.post_attention_layernorm.weight, b_h_init=bc8_bh_init,
                 eps=self.post_attention_layernorm.variance_epsilon, stats_out=bc8_mlp_stats,
                 proj_bias=_mlp_pb,
-            )
-            out = hidden_states + self.mlp(normed_mlp)
-        elif s_hat is not None and bc7_k_slots is not None:
-            normed_mlp = bc70_sm6_sublayer(
-                read, s_hat, self.bc7_mlp_p, self.bc7_mlp_q, bc7_k_slots,
-                self.post_attention_layernorm.weight, b_h_init=bc7_bh_init,
-                eps=self.post_attention_layernorm.variance_epsilon, stats_out=bc7_mlp_stats,
             )
             out = hidden_states + self.mlp(normed_mlp)
         else:
@@ -450,51 +407,25 @@ class LoopResModel(Qwen3Model):
                     )
                 layer.attn_content_norm = Qwen3RMSNorm(hidden, eps=eps)
                 layer.mlp_content_norm = Qwen3RMSNorm(hidden, eps=eps)
-            elif first <= index < last and residual_mode in ("butterfly_cavity_bc70", "butterfly_cavity_bc70_pure"):
-                layer.bc7_attn_p = nn.Parameter(torch.zeros(hidden))
-                layer.bc7_attn_q = nn.Parameter(torch.zeros(hidden))
-                layer.bc7_mlp_p = nn.Parameter(torch.zeros(hidden))
-                layer.bc7_mlp_q = nn.Parameter(torch.zeros(hidden))
             elif first <= index < last and residual_mode == "clean_butterfly_res":
-                _slots = int(getattr(config, "clean_butterfly_slots", 4))
                 _bh = float(getattr(config, "clean_butterfly_bh_init", 4.0))
-                layer.bc10_attn_p = nn.Parameter(torch.zeros(3, _slots + 3))
-                layer.bc10_mlp_p = nn.Parameter(torch.zeros(3, _slots + 3))
+                layer.bc10_attn_p = nn.Parameter(torch.zeros(3, 7))
+                layer.bc10_mlp_p = nn.Parameter(torch.zeros(3, 7))
                 with torch.no_grad():
                     layer.bc10_attn_p[0, 0] = _bh
                     layer.bc10_mlp_p[0, 0] = _bh
             elif first <= index < last and residual_mode == "butterfly_cavity_bc80":
-                _cos = bool(getattr(config, "bc8_cosine_read", False))
-                _mq = bool(getattr(config, "bc8_mudd_q", True))
                 _sp = bool(getattr(config, "bc9_step_phase", False))
-                _sdim = 7 if _cos else 6
-                if _mq:
-                    layer.bc8_q_p = nn.Parameter(torch.zeros(hidden))
-                    layer.bc8_kv_p = nn.Parameter(torch.zeros(hidden))
-                    if not _cos:
-                        layer.bc8_q_q = nn.Parameter(torch.zeros(hidden))
-                        layer.bc8_kv_q = nn.Parameter(torch.zeros(hidden))
-                    if _sp:
-                        layer.bc9_q_step = nn.Parameter(torch.zeros(2, _sdim))
-                        layer.bc9_kv_step = nn.Parameter(torch.zeros(2, _sdim))
-                else:
-                    layer.bc8_attn_p = nn.Parameter(torch.zeros(hidden))
-                    if not _cos:
-                        layer.bc8_attn_q = nn.Parameter(torch.zeros(hidden))
-                    if _sp:
-                        layer.bc9_attn_step = nn.Parameter(torch.zeros(2, _sdim))
+                layer.bc8_attn_p = nn.Parameter(torch.zeros(hidden))
                 layer.bc8_mlp_p = nn.Parameter(torch.zeros(hidden))
-                if not _cos:
-                    layer.bc8_mlp_q = nn.Parameter(torch.zeros(hidden))
                 if _sp:
-                    layer.bc9_mlp_step = nn.Parameter(torch.zeros(2, _sdim))
+                    layer.bc9_attn_step = nn.Parameter(torch.zeros(2, 7))
+                    layer.bc9_mlp_step = nn.Parameter(torch.zeros(2, 7))
             elif index >= last:
                 layer.self_attn.layer_idx = index if share_last else index + (config.steps - 1) * (last - first)
 
         if residual_mode == "clean_butterfly_res":
             _n_blocks = int(getattr(config, "macro_blocks", 7))
-            _slots = int(getattr(config, "clean_butterfly_slots", 4))
-            _unified = bool(getattr(config, "clean_butterfly_unified_read", False))
             _dyn_y = bool(getattr(config, "clean_butterfly_dynamic_y", False))
             _theta = getattr(config, "clean_butterfly_init_theta", None)
             if _theta is None:
@@ -502,8 +433,8 @@ class LoopResModel(Qwen3Model):
             self.bc10_cavity = CleanButterflyRes(
                 hidden_size=hidden,
                 n_blocks=_n_blocks,
-                slots=_slots,
-                unified_read=_unified,
+                slots=int(getattr(config, "clean_butterfly_slots", 4)),
+                unified_read=bool(getattr(config, "clean_butterfly_unified_read", False)),
                 dynamic_y=_dyn_y,
                 geo_gate=bool(getattr(config, "clean_butterfly_geo_gate", False)),
                 shared_bank_gate=bool(getattr(config, "clean_butterfly_shared_bank_gate", False)),
@@ -516,18 +447,17 @@ class LoopResModel(Qwen3Model):
             )
             self._last_bc10_telemetry = None
         elif residual_mode == "butterfly_cavity_bc80":
-            _cos = bool(getattr(config, "bc8_cosine_read", False))
             _core_len = last - first
             _bc8_mb = int(getattr(config, "bc8_macro_blocks", 0))
             _n_blocks = _bc8_mb if _bc8_mb > 0 else _core_len
-            self.register_buffer("bc8_k_slots", make_bc8_k_slots(hidden, rows=7 if _cos else 6, seed=42), persistent=True)
+            self.register_buffer("bc8_k_slots", make_bc8_k_slots(hidden, rows=7, seed=42), persistent=True)
             self.bc80_cavity = ButterflyCavity50Block(
                 hidden_size=hidden,
                 groups=int(getattr(config, "bc4_groups", 1)),
                 has_coda=True,
-                init_theta=float(getattr(config, "bc4_init_theta", math.pi / 16.0)),
-                init_gamma=float(getattr(config, "bc4_init_gamma", math.sqrt(0.90))),
-                init_read=float(getattr(config, "bc4_init_read", 0.025)),
+                init_theta=float(getattr(config, "bc4_init_theta", math.pi / 8.0)),
+                init_gamma=float(getattr(config, "bc4_init_gamma", 0.90)),
+                init_read=float(getattr(config, "bc4_init_read", 0.05)),
                 norm_p=float(getattr(config, "bc50_norm_p", 0.50)),
                 no_rot=bool(getattr(config, "bc4_no_rot", False) or getattr(config, "no_rot", False)),
             )
@@ -538,66 +468,7 @@ class LoopResModel(Qwen3Model):
             if bool(getattr(config, "bc9_wrap_carry", False)):
                 self.bc9_wrap_carry = nn.Parameter(torch.zeros(2))
             self.bc8_coda_p = nn.Parameter(torch.zeros(hidden))
-            if not _cos:
-                self.bc8_coda_q = nn.Parameter(torch.zeros(hidden))
-            self._last_bc4_telemetry = None
             self._last_bc8_telemetry = None
-        elif residual_mode == "butterfly_cavity_bc70":
-            n_blocks = int(getattr(config, "macro_blocks", 7))
-            self.register_buffer("bc7_k_slots", make_bc7_k_slots(hidden, seed=0), persistent=True)
-            self.bc50_blocks = nn.ModuleList([
-                ButterflyCavity50Block(
-                    hidden_size=hidden,
-                    groups=int(getattr(config, "bc4_groups", 1)),
-                    has_coda=(bi == n_blocks - 1),
-                    init_theta=float(getattr(config, "bc4_init_theta", 0.39269908169872414)),
-                    init_gamma=float(getattr(config, "bc4_init_gamma", 0.90)),
-                    init_read=float(getattr(config, "bc4_init_read", 0.05)),
-                    norm_p=float(getattr(config, "bc50_norm_p", 0.50)),
-                    no_rot=bool(getattr(config, "bc4_no_rot", False) or getattr(config, "no_rot", False)),
-                )
-                for bi in range(n_blocks)
-            ])
-            self.bc7_coda_p = nn.Parameter(torch.zeros(hidden))
-            self.bc7_coda_q = nn.Parameter(torch.zeros(hidden))
-            self._last_bc4_telemetry = None
-            self._last_bc7_telemetry = None
-        elif residual_mode == "butterfly_cavity_bc70_pure":
-            n_blocks = int(getattr(config, "macro_blocks", 7))
-            self.register_buffer("bc7_k_slots", make_bc7_k_slots(hidden, seed=0), persistent=True)
-            self.bc70_pure_blocks = nn.ModuleList([
-                ButterflyCavity70PureBlock(
-                    hidden_size=hidden,
-                    groups=int(getattr(config, "bc4_groups", 1)),
-                    init_theta=float(getattr(config, "bc4_init_theta", 0.39269908169872414)),
-                    init_gamma=float(getattr(config, "bc4_init_gamma", 0.90)),
-                    norm_p=float(getattr(config, "bc50_norm_p", 0.50)),
-                    no_rot=bool(getattr(config, "bc4_no_rot", False) or getattr(config, "no_rot", False)),
-                )
-                for _ in range(n_blocks)
-            ])
-            self.bc7_wrap_p = nn.Parameter(torch.zeros(hidden))
-            self.bc7_wrap_q = nn.Parameter(torch.zeros(hidden))
-            self.bc7_coda_p = nn.Parameter(torch.zeros(hidden))
-            self.bc7_coda_q = nn.Parameter(torch.zeros(hidden))
-            self._last_bc4_telemetry = None
-            self._last_bc7_telemetry = None
-        elif residual_mode == "butterfly_cavity_bc50":
-            n_blocks = int(getattr(config, "macro_blocks", 7))
-            self.bc50_blocks = nn.ModuleList([
-                ButterflyCavity50Block(
-                    hidden_size=hidden,
-                    groups=int(getattr(config, "bc4_groups", 1)),
-                    has_coda=(bi == n_blocks - 1),
-                    init_theta=float(getattr(config, "bc4_init_theta", 0.39269908169872414)),
-                    init_gamma=float(getattr(config, "bc4_init_gamma", 0.90)),
-                    init_read=float(getattr(config, "bc4_init_read", 0.05)),
-                    norm_p=float(getattr(config, "bc50_norm_p", 0.50)),
-                    no_rot=bool(getattr(config, "bc4_no_rot", False) or getattr(config, "no_rot", False)),
-                )
-                for bi in range(n_blocks)
-            ])
-            self._last_bc4_telemetry = None
         else:
             self.output_loop_key = nn.Parameter(torch.zeros(hidden))
             self.output_content_key = nn.Parameter(torch.zeros(hidden))
@@ -618,7 +489,7 @@ class LoopResModel(Qwen3Model):
             if not getattr(module.b_base, "_is_hf_initialized", False):
                 module.reset_parameters()
             return
-        if isinstance(module, (ButterflyCavity50Block, ButterflyCavity70PureBlock)):
+        if isinstance(module, ButterflyCavity50Block):
             if not getattr(module.b_ctrl, "_is_hf_initialized", False):
                 module.reset_parameters()
             return
@@ -647,27 +518,13 @@ class LoopResModel(Qwen3Model):
                             module.bc8_k_slots.shape[-1], rows=module.bc8_k_slots.shape[0], seed=42
                         ).to(device=module.bc8_k_slots.device, dtype=module.bc8_k_slots.dtype)
                     )
-            for name in ("bc8_coda_p", "bc8_coda_q", "bc8_b_layer", "bc9_b_step", "bc9_wrap_carry"):
-                if hasattr(module, name):
-                    fill(getattr(module, name))
-        elif module is self and hasattr(module, "bc7_k_slots"):
-            if not getattr(module.bc7_k_slots, "_is_hf_initialized", False) and module.bc7_k_slots.device.type != "meta":
-                with torch.no_grad():
-                    module.bc7_k_slots.copy_(
-                        make_bc7_k_slots(module.bc7_k_slots.shape[-1], seed=0).to(
-                            device=module.bc7_k_slots.device, dtype=module.bc7_k_slots.dtype
-                        )
-                    )
-            for name in ("bc7_wrap_p", "bc7_wrap_q", "bc7_coda_p", "bc7_coda_q"):
+            for name in ("bc8_coda_p", "bc8_b_layer", "bc9_b_step", "bc9_wrap_carry"):
                 if hasattr(module, name):
                     fill(getattr(module, name))
         elif isinstance(module, LoopLayer) and hasattr(module, "attn_loop_key"):
             for name in ("attn_loop_key", "mlp_loop_key", "attn_content_key", "mlp_content_key"):
                 for key in getattr(module, name):
                     fill(key)
-        elif isinstance(module, LoopLayer) and hasattr(module, "bc7_attn_p"):
-            for name in ("bc7_attn_p", "bc7_attn_q", "bc7_mlp_p", "bc7_mlp_q"):
-                fill(getattr(module, name))
         elif isinstance(module, LoopLayer) and hasattr(module, "bc10_mlp_p"):
             _bh = float(getattr(self.config, "clean_butterfly_bh_init", 4.0))
             for name in ("bc10_attn_p", "bc10_mlp_p"):
@@ -676,14 +533,16 @@ class LoopResModel(Qwen3Model):
                     param.data.zero_()
                     param.data[0, 0] = _bh
         elif isinstance(module, LoopLayer) and hasattr(module, "bc8_mlp_p"):
-            for name in (
-                "bc8_q_p", "bc8_q_q", "bc8_kv_p", "bc8_kv_q",
-                "bc8_attn_p", "bc8_attn_q", "bc8_mlp_p", "bc8_mlp_q",
-                "bc9_q_step", "bc9_kv_step", "bc9_attn_step", "bc9_mlp_step",
-            ):
+            for name in ("bc8_attn_p", "bc8_mlp_p", "bc9_attn_step", "bc9_mlp_step"):
                 if hasattr(module, name):
                     fill(getattr(module, name))
 
+    def _resolve_active_steps(self, steps: int | None = None) -> int:
+        if steps is not None:
+            return int(steps)
+        _env_raw = os.environ.get("LOOPRES_ACTIVE_STEPS")
+        _env_steps = int(_env_raw) if (_env_raw and int(_env_raw) > 0) else 0
+        return int(getattr(self, "_active_steps", None) or _env_steps or self.config.steps)
 
     def _forward_bc10_core(
         self,
@@ -691,26 +550,25 @@ class LoopResModel(Qwen3Model):
         attention: dict[str, Any],
         past_key_values: DynamicCache | None,
         position_ids: torch.LongTensor,
+        steps: int | None = None,
     ) -> torch.Tensor:
         first, last = self.config.loop_layers
         core_len = last - first
         n_blocks = int(getattr(self.config, "macro_blocks", 7))
         bsize = core_len // n_blocks
-        steps = int(getattr(self, "_active_steps", None) or self.config.steps)
+        steps = self._resolve_active_steps(steps)
         share_last = getattr(self.config, "kv_mode", "per_step") == "share_last"
         eps = float(self.config.rms_norm_eps)
         cav = self.bc10_cavity
-        slots = cav.slots
-        unified_read = cav.unified_read
         wy_grad_scale = 1.0 / float(n_blocks * max(steps, 1))
+        collect_tel = bool(self.training or getattr(self, "_collect_telemetry", False))
 
         bsz, seq_q, hidden = prelude.shape
         N = bsz * seq_q
         h0 = prelude.reshape(N, hidden)
-        attn_stats = _StatsSink()
-        mlp_stats = _StatsSink()
+        attn_stats = _StatsSink() if collect_tel else None
+        mlp_stats = _StatsSink() if collect_tel else None
         coda_stats: list[torch.Tensor] = []
-        wrap_stats: list[torch.Tensor] = []
 
         gc_cavity = (
             self.training
@@ -736,21 +594,14 @@ class LoopResModel(Qwen3Model):
             y_2d = h_out.reshape(N, hidden)
             u_2d = u_in.reshape(N, hidden)
             psi1, psi2 = bc10_step_phase(step_i, steps)
-            base_next = h0_in if (is_wrap and not unified_read) else y_2d
+            base_next = h0_in if is_wrap else y_2d
             M_out, u_mid = cav(
                 M_in, y_2d, u_2d, base_next, blk_i, psi1, psi2,
                 wy_grad_scale=wy_grad_scale,
                 m_hat=S_in[:, 1:] if (cav.geo_gate or cav.shared_bank_gate) else None,
             )
             S_out = clean_butterfly_build_bank(h0_in, M_out)
-            if unified_read and is_wrap:
-                acc_dt = torch.float64 if h0_in.dtype == torch.float64 else torch.float32
-                p_wrap_s = cav.eval_wrap_p(psi1, acc_dt)
-                u_out = clean_butterfly_read(
-                    h0_in, S_out, p_wrap_s, h0_in, eps=eps, is_coda=True,
-                    stats_out=wrap_stats if record_stats else None,
-                ).reshape(bsz, seq_q, hidden)
-            elif use_coda:
+            if use_coda:
                 u_out = clean_butterfly_read(
                     u_mid, S_out, cav.p_coda, u_mid, eps=eps, is_coda=True,
                     stats_out=coda_stats if record_stats else None,
@@ -771,7 +622,7 @@ class LoopResModel(Qwen3Model):
                     self.layers[i].gradient_checkpointing = False
                 with torch.no_grad():
                     h0_a = h0.detach()
-                    M_a = torch.zeros((N, slots, hidden), device=prelude.device, dtype=prelude.dtype)
+                    M_a = torch.zeros((N, 4, hidden), device=prelude.device, dtype=prelude.dtype)
                     u_a = prelude.detach()
                     S_hat_a = clean_butterfly_build_bank(h0_a, M_a)
                     for step in range(steps):
@@ -802,7 +653,7 @@ class LoopResModel(Qwen3Model):
                 for i, flag in zip(range(first, last), saved_gc):
                     self.layers[i].gradient_checkpointing = flag
 
-            M = torch.zeros((N, slots, hidden), device=prelude.device, dtype=prelude.dtype)
+            M = torch.zeros((N, 4, hidden), device=prelude.device, dtype=prelude.dtype)
             u = prelude
             S_hat = clean_butterfly_build_bank(h0, M)
             for step in range(steps):
@@ -833,12 +684,12 @@ class LoopResModel(Qwen3Model):
                     use_coda = (blk_i == n_blocks - 1) and (step == steps - 1)
                     if gc_cavity:
                         u, M, S_hat = grad_checkpoint(
-                            _cavity_and_bank, M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, True, use_reentrant=False
+                            _cavity_and_bank, M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, collect_tel, use_reentrant=False
                         )
                     else:
-                        u, M, S_hat = _cavity_and_bank(M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, True)
+                        u, M, S_hat = _cavity_and_bank(M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, collect_tel)
         else:
-            M = torch.zeros((N, slots, hidden), device=prelude.device, dtype=prelude.dtype)
+            M = torch.zeros((N, 4, hidden), device=prelude.device, dtype=prelude.dtype)
             u = prelude
             S_hat = clean_butterfly_build_bank(h0, M)
             for step in range(steps):
@@ -865,61 +716,75 @@ class LoopResModel(Qwen3Model):
                     use_coda = (blk_i == n_blocks - 1) and (step == steps - 1)
                     if gc_cavity:
                         u, M, S_hat = grad_checkpoint(
-                            _cavity_and_bank, M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, True, use_reentrant=False
+                            _cavity_and_bank, M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, collect_tel, use_reentrant=False
                         )
                     else:
-                        u, M, S_hat = _cavity_and_bank(M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, True)
+                        u, M, S_hat = _cavity_and_bank(M, h, u, h0, S_hat, step, blk_i, is_wrap, use_coda, collect_tel)
 
-        if self.training and unified_read and steps <= 1:
-            u = u + 0.0 * cav.p_wrap.sum().to(u.dtype)
+        if collect_tel:
+            with torch.no_grad():
+                dev = u.device
+                zero = torch.zeros((), device=dev, dtype=torch.float32)
+                attn_stack = torch.stack(attn_stats.items) if (attn_stats is not None and attn_stats.items) else None
+                mlp_stack = torch.stack(mlp_stats.items) if (mlp_stats is not None and mlp_stats.items) else None
+                coda_w = coda_stats[-1] if coda_stats else None
+                tau_parts = []
+                for st in (attn_stack, mlp_stack):
+                    if st is not None and st.shape[-1] >= 3:
+                        tau_parts.append(st[:, 2])
+                if coda_w is not None and coda_w.numel() >= 3:
+                    tau_parts.append(coda_w[2:3])
 
-        with torch.no_grad():
-            attn_stack = torch.stack(attn_stats.items) if attn_stats.items else None
-            mlp_stack = torch.stack(mlp_stats.items) if mlp_stats.items else None
-            coda_w = coda_stats[-1] if coda_stats else None
-            wrap_stack = torch.stack(wrap_stats) if wrap_stats else None
-            tel: dict[str, float] = {
-                "bc10_attn_replace": (1.0 - float(attn_stack[:, 0].mean().item())) if attn_stack is not None else 0.0,
-                "bc10_mlp_replace": (1.0 - float(mlp_stack[:, 0].mean().item())) if mlp_stack is not None else 0.0,
-                "bc10_coda_replace": (1.0 - float(coda_w[0].item())) if coda_w is not None else 0.0,
-                "bc10_coda_h0_w": float(coda_w[1].item()) if coda_w is not None else 0.0,
-                "bc10_u_coda_rms": float(u.float().square().mean().sqrt().item()),
-                "bc10_m_rms": float(M.float().square().mean().sqrt().item()),
-            }
-            if wrap_stack is not None:
-                tel["bc10_wrap_replace"] = 1.0 - float(wrap_stack[:, 0].mean().item())
-            tau_parts = []
-            for st in (attn_stack, mlp_stack, wrap_stack):
-                if st is not None and st.shape[-1] >= 3:
-                    tau_parts.append(st[:, 2])
-            if coda_w is not None and coda_w.numel() >= 3:
-                tau_parts.append(coda_w[2:3])
-            tel["bc10_tau_mean"] = float(torch.cat(tau_parts).mean().item()) if tau_parts else 0.0
-            bb = cav.b_base.detach()
-            if hasattr(bb, "full_tensor"):
-                bb = bb.full_tensor()
-            bb = bb.float()
-            nt, ns = cav.n_theta, cav.slots
-            th_base = bb[:nt]
-            if cav.theta_scale != 1.0:
-                th_base = cav.init_theta + cav.theta_scale * (th_base - cav.init_theta)
-            tel["bc10_theta_rms"] = float(th_base.square().mean().sqrt().item())
-            tel["bc10_damp_mean"] = float(torch.sigmoid(bb[nt : nt + ns]).mean().item())
-            if not unified_read:
-                tel["bc10_r_rms"] = float(bb[nt + 2 * ns : nt + 3 * ns].square().mean().sqrt().item())
-            if cav.geo_gate:
-                wg = cav.W_geo.detach()
-                if hasattr(wg, "full_tensor"):
-                    wg = wg.full_tensor()
-                tel["bc10_wgeo_rms"] = float(wg.float().square().mean().sqrt().item())
-            if cav.shared_bank_gate:
-                aslot = cav.A_slot.detach()
-                if hasattr(aslot, "full_tensor"):
-                    aslot = aslot.full_tensor()
-                aslot_f = aslot.float()
-                tel["bc10_aslot_y_rms"] = float(aslot_f[0].square().mean().sqrt().item())
-                tel["bc10_aslot_m_rms"] = float(aslot_f[1:].square().mean().sqrt().item())
-            self._last_bc10_telemetry = tel
+                bb = cav.b_base.detach()
+                if hasattr(bb, "full_tensor"):
+                    bb = bb.full_tensor()
+                bb = bb.float().to(dev)
+                th_base = bb[:4]
+                if cav.theta_scale != 1.0:
+                    th_base = cav.init_theta + cav.theta_scale * (th_base - cav.init_theta)
+
+                keys: list[str] = [
+                    "bc10_attn_replace",
+                    "bc10_mlp_replace",
+                    "bc10_coda_replace",
+                    "bc10_coda_h0_w",
+                    "bc10_u_coda_rms",
+                    "bc10_m_rms",
+                    "bc10_tau_mean",
+                    "bc10_theta_rms",
+                    "bc10_damp_mean",
+                    "bc10_r_rms",
+                ]
+                vals: list[torch.Tensor] = [
+                    (1.0 - attn_stack[:, 0].float().mean()) if attn_stack is not None else zero,
+                    (1.0 - mlp_stack[:, 0].float().mean()) if mlp_stack is not None else zero,
+                    (1.0 - coda_w[0].float()) if coda_w is not None else zero,
+                    coda_w[1].float() if coda_w is not None else zero,
+                    u.float().square().mean().sqrt(),
+                    M.float().square().mean().sqrt(),
+                    torch.cat(tau_parts).float().mean().to(dev) if tau_parts else zero,
+                    th_base.square().mean().sqrt(),
+                    torch.sigmoid(bb[4:8]).mean(),
+                    bb[12:16].square().mean().sqrt(),
+                ]
+                if cav.geo_gate:
+                    wg = cav.W_geo.detach()
+                    if hasattr(wg, "full_tensor"):
+                        wg = wg.full_tensor()
+                    keys.append("bc10_wgeo_rms")
+                    vals.append(wg.float().square().mean().sqrt().to(dev))
+                if cav.shared_bank_gate:
+                    aslot = cav.A_slot.detach()
+                    if hasattr(aslot, "full_tensor"):
+                        aslot = aslot.full_tensor()
+                    aslot_f = aslot.float().to(dev)
+                    keys.extend(("bc10_aslot_y_rms", "bc10_aslot_m_rms"))
+                    vals.extend((
+                        aslot_f[0].square().mean().sqrt(),
+                        aslot_f[1:].square().mean().sqrt(),
+                    ))
+                packed = torch.stack(vals).cpu().tolist()
+                self._last_bc10_telemetry = {k: float(v) for k, v in zip(keys, packed)}
         return u
 
     def _forward_bc8_core(
@@ -928,23 +793,22 @@ class LoopResModel(Qwen3Model):
         attention: dict[str, Any],
         past_key_values: DynamicCache | None,
         position_ids: torch.LongTensor,
+        steps: int | None = None,
     ) -> torch.Tensor:
         first, last = self.config.loop_layers
         core_len = last - first
         bc8_mb = int(getattr(self.config, "bc8_macro_blocks", 0))
         n_blocks = bc8_mb if bc8_mb > 0 else core_len
         bsize = core_len // n_blocks
-        steps = int(getattr(self, "_active_steps", None) or self.config.steps)
+        steps = self._resolve_active_steps(steps)
         share_last = getattr(self.config, "kv_mode", "per_step") == "share_last"
-        bh_init = float(getattr(self.config, "bc7_bh_init", 4.0))
-        cosine_read = bool(getattr(self.config, "bc8_cosine_read", False))
-        mudd_q = bool(getattr(self.config, "bc8_mudd_q", True))
+        bh_init = float(getattr(self.config, "bc7_bh_init", 3.0))
         use_depth_bias = bool(getattr(self.config, "bc8_depth_bias", False)) and hasattr(self, "bc8_b_layer")
         use_step_phase = bool(getattr(self.config, "bc9_step_phase", False)) and hasattr(self, "bc9_b_step")
         use_wrap_carry = bool(getattr(self.config, "bc9_wrap_carry", False)) and hasattr(self, "bc9_wrap_carry")
         eps = float(self.config.rms_norm_eps)
         k_slots = self.bc8_k_slots.to(dtype=prelude.dtype)
-        coda_q = getattr(self, "bc8_coda_q", None)
+        collect_tel = bool(self.training or getattr(self, "_collect_telemetry", False))
 
         bsz, seq_q, hidden = prelude.shape
         N = bsz * seq_q
@@ -957,9 +821,8 @@ class LoopResModel(Qwen3Model):
         wrap_scale = math.sqrt(float(hidden)) if use_wrap_carry else 0.0
 
         h0 = prelude.reshape(N, 1, hidden)
-        q_stats = _StatsSink()
-        kv_stats = _StatsSink()
-        mlp_stats = _StatsSink()
+        attn_stats = _StatsSink() if collect_tel else None
+        mlp_stats = _StatsSink() if collect_tel else None
         coda_stats: list[torch.Tensor] = []
 
         gc_cavity = (
@@ -983,7 +846,7 @@ class LoopResModel(Qwen3Model):
             record_stats: bool,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             y_g = h_out.reshape(N, 1, hidden)
-            psi1, psi2 = _bc9_step_phase(step_i, steps)
+            psi1, psi2 = bc10_step_phase(step_i, steps)
             acc_dt = torch.float64 if y_g.dtype == torch.float64 else torch.float32
             if is_wrap:
                 if use_wrap_carry:
@@ -1019,9 +882,9 @@ class LoopResModel(Qwen3Model):
             S_out = bc80_build_bank(h0_in, M_out)
             if use_coda:
                 y_c = u_g.reshape(N, hidden)
-                u_out = bc80_read_coda(
-                    y_c, S_out, self.bc8_coda_p, coda_q, k_slots, y_c,
-                    cosine_read=cosine_read, b_h_init=bh_init, eps=eps,
+                u_out = bc80_cos_sm6_coda(
+                    y_c, S_out, self.bc8_coda_p, k_slots, y_c,
+                    b_h_init=bh_init, eps=eps,
                     stats_out=coda_stats if record_stats else None,
                 ).reshape(bsz, seq_q, hidden)
             else:
@@ -1045,7 +908,7 @@ class LoopResModel(Qwen3Model):
                     S_hat_a = bc80_build_bank(h0_a, M_a)
                     for step in range(steps):
                         do_cap = step == steps - 1
-                        psi1, psi2 = _bc9_step_phase(step, steps)
+                        psi1, psi2 = bc10_step_phase(step, steps)
                         for blk_i in range(n_blocks):
                             h_a = u_a
                             for offset in range(blk_i * bsize, (blk_i + 1) * bsize):
@@ -1057,8 +920,6 @@ class LoopResModel(Qwen3Model):
                                     s_hat=S_hat_a,
                                     bc8_k_slots=k_slots,
                                     bc8_bh_init=bh_init,
-                                    bc8_cosine_read=cosine_read,
-                                    bc8_mudd_q=mudd_q,
                                     bc9_step_psi1=psi1,
                                     bc9_step_psi2=psi2,
                                     bc9_read_scale=read_scale,
@@ -1080,7 +941,7 @@ class LoopResModel(Qwen3Model):
             S_hat = bc80_build_bank(h0, M)
             for step in range(steps):
                 is_final = step == steps - 1
-                psi1, psi2 = _bc9_step_phase(step, steps)
+                psi1, psi2 = bc10_step_phase(step, steps)
                 step_attn = attention if (is_final and past_key_values is not None) else attn_no_cache
                 for blk_i in range(n_blocks):
                     h = u
@@ -1097,10 +958,7 @@ class LoopResModel(Qwen3Model):
                             s_hat=S_hat,
                             bc8_k_slots=k_slots,
                             bc8_bh_init=bh_init,
-                            bc8_cosine_read=cosine_read,
-                            bc8_mudd_q=mudd_q,
-                            bc8_q_stats=q_stats if mudd_q else None,
-                            bc8_kv_stats=kv_stats,
+                            bc8_attn_stats=attn_stats,
                             bc8_mlp_stats=mlp_stats,
                             bc9_step_psi1=psi1,
                             bc9_step_psi2=psi2,
@@ -1111,17 +969,17 @@ class LoopResModel(Qwen3Model):
                     use_coda = (blk_i == n_blocks - 1) and (step == steps - 1)
                     if gc_cavity:
                         u, M, S_hat = grad_checkpoint(
-                            _cavity_and_bank, M, h, u, h0, step, blk_i, is_wrap, use_coda, True, use_reentrant=False
+                            _cavity_and_bank, M, h, u, h0, step, blk_i, is_wrap, use_coda, collect_tel, use_reentrant=False
                         )
                     else:
-                        u, M, S_hat = _cavity_and_bank(M, h, u, h0, step, blk_i, is_wrap, use_coda, True)
+                        u, M, S_hat = _cavity_and_bank(M, h, u, h0, step, blk_i, is_wrap, use_coda, collect_tel)
         else:
             M = torch.zeros((N, 1, 4, hidden), device=prelude.device, dtype=prelude.dtype)
             u = prelude
             S_hat = bc80_build_bank(h0, M)
             for step in range(steps):
                 overwrite = share_last and (step > 0) and (past_key_values is not None)
-                psi1, psi2 = _bc9_step_phase(step, steps)
+                psi1, psi2 = bc10_step_phase(step, steps)
                 for blk_i in range(n_blocks):
                     h = u
                     for offset in range(blk_i * bsize, (blk_i + 1) * bsize):
@@ -1134,10 +992,7 @@ class LoopResModel(Qwen3Model):
                             s_hat=S_hat,
                             bc8_k_slots=k_slots,
                             bc8_bh_init=bh_init,
-                            bc8_cosine_read=cosine_read,
-                            bc8_mudd_q=mudd_q,
-                            bc8_q_stats=q_stats if mudd_q else None,
-                            bc8_kv_stats=kv_stats,
+                            bc8_attn_stats=attn_stats,
                             bc8_mlp_stats=mlp_stats,
                             bc9_step_psi1=psi1,
                             bc9_step_psi2=psi2,
@@ -1148,410 +1003,84 @@ class LoopResModel(Qwen3Model):
                     use_coda = (blk_i == n_blocks - 1) and (step == steps - 1)
                     if gc_cavity:
                         u, M, S_hat = grad_checkpoint(
-                            _cavity_and_bank, M, h, u, h0, step, blk_i, is_wrap, use_coda, True, use_reentrant=False
+                            _cavity_and_bank, M, h, u, h0, step, blk_i, is_wrap, use_coda, collect_tel, use_reentrant=False
                         )
                     else:
-                        u, M, S_hat = _cavity_and_bank(M, h, u, h0, step, blk_i, is_wrap, use_coda, True)
+                        u, M, S_hat = _cavity_and_bank(M, h, u, h0, step, blk_i, is_wrap, use_coda, collect_tel)
 
         if self.training and use_wrap_carry and steps <= 1:
             u = u + 0.0 * self.bc9_wrap_carry.sum().to(u.dtype)
 
-        with torch.no_grad():
-            kv_stack = torch.stack(kv_stats.items) if kv_stats.items else None
-            mlp_stack = torch.stack(mlp_stats.items) if mlp_stats.items else None
-            q_stack = torch.stack(q_stats.items) if q_stats.items else None
-            coda_w = coda_stats[-1] if coda_stats else None
-            tel: dict[str, float] = {}
-            if mudd_q:
-                tel["bc8_q_replace"] = (1.0 - float(q_stack[:, 0].mean().item())) if q_stack is not None else 0.0
-                tel["bc8_kv_replace"] = (1.0 - float(kv_stack[:, 0].mean().item())) if kv_stack is not None else 0.0
-            else:
-                tel["bc8_attn_replace"] = (1.0 - float(kv_stack[:, 0].mean().item())) if kv_stack is not None else 0.0
-            tel["bc8_mlp_replace"] = (1.0 - float(mlp_stack[:, 0].mean().item())) if mlp_stack is not None else 0.0
-            tel["bc8_coda_replace"] = (1.0 - float(coda_w[0].item())) if coda_w is not None else 0.0
-            tel["bc8_coda_h0_w"] = float(coda_w[1].item()) if coda_w is not None else 0.0
-            tel["bc8_u_coda_rms"] = float(u.float().square().mean().sqrt().item())
-            tel["bc8_m_rms"] = float(M.float().square().mean().sqrt().item())
-            if use_depth_bias:
-                _bl = (depth_scale * self.bc8_b_layer.detach()).float()
-                tel["bc8_b_layer_rms"] = float(_bl.square().mean().sqrt().item())
-            if use_step_phase:
-                _bs = (depth_scale * self.bc9_b_step.detach()).float()
-                tel["bc9_b_step_rms"] = float(_bs.square().mean().sqrt().item())
-                _ss_sq = 0.0
-                _ss_cnt = 0
-                _sp_names = ("bc9_q_step", "bc9_kv_step", "bc9_mlp_step") if mudd_q else ("bc9_attn_step", "bc9_mlp_step")
-                for idx in range(first, last):
-                    _lyr = self.layers[idx]
-                    for _sn in _sp_names:
-                        if hasattr(_lyr, _sn):
-                            _t = getattr(_lyr, _sn).detach()
-                            if hasattr(_t, "to_local"):
-                                _t = _t.to_local()
-                            if _t.numel() > 0:
-                                _tf = (read_scale * _t).float()
-                                _ss_sq += float(_tf.square().sum().item())
-                                _ss_cnt += int(_tf.numel())
-                tel["bc9_sub_step_rms"] = (_ss_sq / max(_ss_cnt, 1)) ** 0.5
-            if use_wrap_carry:
-                _wc = self.bc9_wrap_carry.detach().float()
-                _psi1_0, _ = _bc9_step_phase(0, max(steps, 2))
-                _psi1_1, _ = _bc9_step_phase(1, max(steps, 3))
-                tel["bc9_wrap_alpha0"] = float(torch.tanh(wrap_scale * (_wc[0] + _psi1_0 * _wc[1])).item())
-                tel["bc9_wrap_alpha1"] = float(torch.tanh(wrap_scale * (_wc[0] + _psi1_1 * _wc[1])).item())
-            if cosine_read:
+        if collect_tel:
+            with torch.no_grad():
+                dev = u.device
+                zero = torch.zeros((), device=dev, dtype=torch.float32)
+                attn_stack = torch.stack(attn_stats.items) if (attn_stats is not None and attn_stats.items) else None
+                mlp_stack = torch.stack(mlp_stats.items) if (mlp_stats is not None and mlp_stats.items) else None
+                coda_w = coda_stats[-1] if coda_stats else None
+
                 tau_parts = []
-                if q_stack is not None and q_stack.shape[-1] >= 3:
-                    tau_parts.append(q_stack[:, 2])
-                if kv_stack is not None and kv_stack.shape[-1] >= 3:
-                    tau_parts.append(kv_stack[:, 2])
-                if mlp_stack is not None and mlp_stack.shape[-1] >= 3:
-                    tau_parts.append(mlp_stack[:, 2])
+                for st in (attn_stack, mlp_stack):
+                    if st is not None and st.shape[-1] >= 3:
+                        tau_parts.append(st[:, 2])
                 if coda_w is not None and coda_w.numel() >= 3:
                     tau_parts.append(coda_w[2:3])
-                tel["bc8_tau_mean"] = float(torch.cat(tau_parts).mean().item()) if tau_parts else 0.0
-            self._last_bc8_telemetry = tel
-        return u
 
-
-    def _forward_bc7_core(
-        self,
-        prelude: torch.Tensor,
-        attention: dict[str, Any],
-        past_key_values: DynamicCache | None,
-        position_ids: torch.LongTensor,
-    ) -> torch.Tensor:
-        first, last = self.config.loop_layers
-        core_len = last - first
-        steps = int(getattr(self, "_active_steps", None) or self.config.steps)
-        n_blocks = int(self.config.macro_blocks)
-        bsize = core_len // n_blocks
-        share_last = getattr(self.config, "kv_mode", "per_step") == "share_last"
-        is_pure = getattr(self.config, "residual_mode", "") == "butterfly_cavity_bc70_pure"
-        bh_init = float(getattr(self.config, "bc7_bh_init", 3.0))
-        eps = float(self.config.rms_norm_eps)
-        k_slots = self.bc7_k_slots
-
-        bsz, seq_q, hidden = prelude.shape
-        N = bsz * seq_q
-        h0 = prelude.reshape(N, 1, hidden)
-        h0_2d = prelude.reshape(N, hidden)
-        attn_stats = _StatsSink()
-        mlp_stats = _StatsSink()
-        coda_stats: list[torch.Tensor] = []
-        wrap_stats: list[torch.Tensor] = []
-
-        if share_last and steps > 1 and (past_key_values is None or seq_q > 1):
-            doc_meta = build_packed_doc_meta(position_ids)
-            captured_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-            attn_no_cache = dict(attention)
-            attn_no_cache[_ATTN_CACHE_KW] = None
-
-            saved_gc = [getattr(self.layers[i], "gradient_checkpointing", False) for i in range(first, last)]
-            try:
-                for i in range(first, last):
-                    self.layers[i].gradient_checkpointing = False
-                with torch.no_grad():
-                    h0_a = h0.detach()
-                    h0_a_2d = h0_2d.detach()
-                    M_a = torch.zeros((N, 1, 4, hidden), device=prelude.device, dtype=prelude.dtype)
-                    u_a = prelude.detach()
-                    S_hat_a = bc70_build_bank(h0_a, M_a)
-                    for step in range(steps):
-                        do_cap = step == steps - 1
-                        for blk in range(n_blocks):
-                            h = u_a
-                            for offset in range(blk * bsize, (blk + 1) * bsize):
-                                idx = first + offset
-                                self.layers[idx].self_attn.layer_idx = idx
-                                res_l = self.layers[idx](
-                                    h,
-                                    capture_kv=do_cap,
-                                    s_hat=S_hat_a,
-                                    bc7_k_slots=k_slots,
-                                    bc7_bh_init=bh_init,
-                                    **attn_no_cache,
-                                )
-                                if do_cap:
-                                    h, captured_kv[idx] = res_l
-                                else:
-                                    h = res_l
-                            y_g = h.reshape(N, 1, hidden)
-                            is_wrap = (blk == n_blocks - 1) and (step < steps - 1)
-                            use_coda = (blk == n_blocks - 1) and (step == steps - 1)
-                            if is_pure:
-                                M_a = self.bc70_pure_blocks[blk](M_a, y_g, u_a.reshape(N, 1, hidden))
-                                S_hat_a = bc70_build_bank(h0_a, M_a)
-                                if is_wrap:
-                                    u_a = bc70_sm6_coda(
-                                        h0_a_2d, S_hat_a, self.bc7_wrap_p, self.bc7_wrap_q, k_slots, h0_a_2d,
-                                        b_h_init=bh_init, eps=eps,
-                                    ).reshape(bsz, seq_q, hidden)
-                                elif use_coda:
-                                    y_2d = h.reshape(N, hidden)
-                                    u_a = bc70_sm6_coda(
-                                        y_2d, S_hat_a, self.bc7_coda_p, self.bc7_coda_q, k_slots, y_2d,
-                                        b_h_init=bh_init, eps=eps,
-                                    ).reshape(bsz, seq_q, hidden)
-                                else:
-                                    u_a = h
-                            else:
-                                base_next = h0_a if is_wrap else y_g
-                                M_a, u_g = self.bc50_blocks[blk](M_a, y_g, u_a.reshape(N, 1, hidden), base_next, use_coda=use_coda)
-                                S_hat_a = bc70_build_bank(h0_a, M_a)
-                                if use_coda:
-                                    y_c = u_g.reshape(N, hidden)
-                                    u_a = bc70_sm6_coda(
-                                        y_c, S_hat_a, self.bc7_coda_p, self.bc7_coda_q, k_slots, y_c,
-                                        b_h_init=bh_init, eps=eps,
-                                    ).reshape(bsz, seq_q, hidden)
-                                else:
-                                    u_a = u_g.reshape(bsz, seq_q, hidden)
-            finally:
-                for i, flag in zip(range(first, last), saved_gc):
-                    self.layers[i].gradient_checkpointing = flag
-
-            M = torch.zeros((N, 1, 4, hidden), device=prelude.device, dtype=prelude.dtype)
-            u = prelude
-            S_hat = bc70_build_bank(h0, M)
-            for step in range(steps):
-                is_final = step == steps - 1
-                step_attn = attention if (is_final and past_key_values is not None) else attn_no_cache
-                for blk in range(n_blocks):
-                    h = u
-                    for offset in range(blk * bsize, (blk + 1) * bsize):
-                        idx = first + offset
-                        layer = self.layers[idx]
-                        layer.self_attn.layer_idx = idx
-                        pk, pv = (None, None) if is_final else captured_kv[idx]
-                        h = layer(
-                            h,
-                            doc_meta=None if is_final else doc_meta,
-                            past_k=pk,
-                            past_v=pv,
-                            s_hat=S_hat,
-                            bc7_k_slots=k_slots,
-                            bc7_bh_init=bh_init,
-                            bc7_attn_stats=attn_stats,
-                            bc7_mlp_stats=mlp_stats,
-                            **step_attn,
-                        )
-                    y_g = h.reshape(N, 1, hidden)
-                    is_wrap = (blk == n_blocks - 1) and (step < steps - 1)
-                    use_coda = (blk == n_blocks - 1) and (step == steps - 1)
-                    if is_pure:
-                        M = self.bc70_pure_blocks[blk](M, y_g, u.reshape(N, 1, hidden))
-                        S_hat = bc70_build_bank(h0, M)
-                        if is_wrap:
-                            u = bc70_sm6_coda(
-                                h0_2d, S_hat, self.bc7_wrap_p, self.bc7_wrap_q, k_slots, h0_2d,
-                                b_h_init=bh_init, eps=eps, stats_out=wrap_stats,
-                            ).reshape(bsz, seq_q, hidden)
-                        elif use_coda:
-                            y_2d = h.reshape(N, hidden)
-                            u = bc70_sm6_coda(
-                                y_2d, S_hat, self.bc7_coda_p, self.bc7_coda_q, k_slots, y_2d,
-                                b_h_init=bh_init, eps=eps, stats_out=coda_stats,
-                            ).reshape(bsz, seq_q, hidden)
-                        else:
-                            u = h
-                    else:
-                        base_next = h0 if is_wrap else y_g
-                        M, u_g = self.bc50_blocks[blk](M, y_g, u.reshape(N, 1, hidden), base_next, use_coda=use_coda)
-                        S_hat = bc70_build_bank(h0, M)
-                        if use_coda:
-                            y_c = u_g.reshape(N, hidden)
-                            u = bc70_sm6_coda(
-                                y_c, S_hat, self.bc7_coda_p, self.bc7_coda_q, k_slots, y_c,
-                                b_h_init=bh_init, eps=eps, stats_out=coda_stats,
-                            ).reshape(bsz, seq_q, hidden)
-                        else:
-                            u = u_g.reshape(bsz, seq_q, hidden)
-        else:
-            M = torch.zeros((N, 1, 4, hidden), device=prelude.device, dtype=prelude.dtype)
-            u = prelude
-            S_hat = bc70_build_bank(h0, M)
-            for step in range(steps):
-                overwrite = share_last and (step > 0) and (past_key_values is not None)
-                for blk in range(n_blocks):
-                    h = u
-                    for offset in range(blk * bsize, (blk + 1) * bsize):
-                        idx = first + offset
-                        layer = self.layers[idx]
-                        layer.self_attn.layer_idx = idx if share_last else idx + step * core_len
-                        h = layer(
-                            h,
-                            overwrite_cache=overwrite,
-                            s_hat=S_hat,
-                            bc7_k_slots=k_slots,
-                            bc7_bh_init=bh_init,
-                            bc7_attn_stats=attn_stats,
-                            bc7_mlp_stats=mlp_stats,
-                            **attention,
-                        )
-                    y_g = h.reshape(N, 1, hidden)
-                    is_wrap = (blk == n_blocks - 1) and (step < steps - 1)
-                    use_coda = (blk == n_blocks - 1) and (step == steps - 1)
-                    if is_pure:
-                        M = self.bc70_pure_blocks[blk](M, y_g, u.reshape(N, 1, hidden))
-                        S_hat = bc70_build_bank(h0, M)
-                        if is_wrap:
-                            u = bc70_sm6_coda(
-                                h0_2d, S_hat, self.bc7_wrap_p, self.bc7_wrap_q, k_slots, h0_2d,
-                                b_h_init=bh_init, eps=eps, stats_out=wrap_stats,
-                            ).reshape(bsz, seq_q, hidden)
-                        elif use_coda:
-                            y_2d = h.reshape(N, hidden)
-                            u = bc70_sm6_coda(
-                                y_2d, S_hat, self.bc7_coda_p, self.bc7_coda_q, k_slots, y_2d,
-                                b_h_init=bh_init, eps=eps, stats_out=coda_stats,
-                            ).reshape(bsz, seq_q, hidden)
-                        else:
-                            u = h
-                    else:
-                        base_next = h0 if is_wrap else y_g
-                        M, u_g = self.bc50_blocks[blk](M, y_g, u.reshape(N, 1, hidden), base_next, use_coda=use_coda)
-                        S_hat = bc70_build_bank(h0, M)
-                        if use_coda:
-                            y_c = u_g.reshape(N, hidden)
-                            u = bc70_sm6_coda(
-                                y_c, S_hat, self.bc7_coda_p, self.bc7_coda_q, k_slots, y_c,
-                                b_h_init=bh_init, eps=eps, stats_out=coda_stats,
-                            ).reshape(bsz, seq_q, hidden)
-                        else:
-                            u = u_g.reshape(bsz, seq_q, hidden)
-
-        with torch.no_grad():
-            attn_w0 = float(torch.stack(attn_stats.items)[:, 0].mean().item()) if attn_stats.items else 1.0
-            mlp_w0 = float(torch.stack(mlp_stats.items)[:, 0].mean().item()) if mlp_stats.items else 1.0
-            coda_w = coda_stats[-1] if coda_stats else None
-            tel: dict[str, float] = {
-                "bc7_attn_replace": 1.0 - attn_w0,
-                "bc7_mlp_replace": 1.0 - mlp_w0,
-                "bc7_coda_replace": (1.0 - float(coda_w[0].item())) if coda_w is not None else 0.0,
-                "bc7_coda_h0_w": float(coda_w[1].item()) if coda_w is not None else 0.0,
-                "bc7_u_coda_rms": float(u.float().square().mean().sqrt().item()),
-                "bc7_m_rms": float(M.float().square().mean().sqrt().item()),
-            }
-            if wrap_stats:
-                tel["bc7_wrap_replace"] = 1.0 - float(torch.stack(wrap_stats)[:, 0].mean().item())
-            self._last_bc7_telemetry = tel
-        return u
-
-    def _forward_bc50_core(
-        self,
-        prelude: torch.Tensor,
-        attention: dict[str, Any],
-        past_key_values: DynamicCache | None,
-        position_ids: torch.LongTensor,
-    ) -> torch.Tensor:
-        first, last = self.config.loop_layers
-        core_len = last - first
-        steps = int(getattr(self, "_active_steps", None) or self.config.steps)
-        n_blocks = int(self.config.macro_blocks)
-        bsize = core_len // n_blocks
-        share_last = getattr(self.config, "kv_mode", "per_step") == "share_last"
-
-        bsz, seq_q, hidden = prelude.shape
-        G = int(self.config.bc4_groups)
-        DH = hidden // G
-        N = bsz * seq_q
-        h0 = prelude.reshape(N, G, DH)
-        u_wrap_ref = None
-
-        if share_last and steps > 1 and (past_key_values is None or seq_q > 1):
-            doc_meta = build_packed_doc_meta(position_ids)
-            captured_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-            attn_no_cache = dict(attention)
-            attn_no_cache[_ATTN_CACHE_KW] = None
-
-            saved_gc = [getattr(self.layers[i], "gradient_checkpointing", False) for i in range(first, last)]
-            try:
-                for i in range(first, last):
-                    self.layers[i].gradient_checkpointing = False
-                with torch.no_grad():
-                    h0_a = h0.detach()
-                    M_a = torch.zeros((N, G, 4, DH), device=prelude.device, dtype=prelude.dtype)
-                    u_a = prelude.detach()
-                    for step in range(steps):
-                        do_cap = step == steps - 1
-                        for blk in range(n_blocks):
-                            h = u_a
-                            for offset in range(blk * bsize, (blk + 1) * bsize):
-                                idx = first + offset
-                                self.layers[idx].self_attn.layer_idx = idx
-                                res_l = self.layers[idx](h, capture_kv=do_cap, **attn_no_cache)
-                                if do_cap:
-                                    h, captured_kv[idx] = res_l
-                                else:
-                                    h = res_l
-                            y_g = h.reshape(N, G, DH)
-                            is_wrap = (blk == n_blocks - 1) and (step < steps - 1)
-                            use_coda = (blk == n_blocks - 1) and (step == steps - 1)
-                            base_next = h0_a if is_wrap else y_g
-                            M_a, u_g = self.bc50_blocks[blk](M_a, y_g, u_a.reshape(N, G, DH), base_next, use_coda=use_coda)
-                            u_a = u_g.reshape(bsz, seq_q, hidden)
-            finally:
-                for i, flag in zip(range(first, last), saved_gc):
-                    self.layers[i].gradient_checkpointing = flag
-
-            M = torch.zeros((N, G, 4, DH), device=prelude.device, dtype=prelude.dtype)
-            u = prelude
-            for step in range(steps):
-                is_final = step == steps - 1
-                step_attn = attention if (is_final and past_key_values is not None) else attn_no_cache
-                for blk in range(n_blocks):
-                    h = u
-                    for offset in range(blk * bsize, (blk + 1) * bsize):
-                        idx = first + offset
-                        layer = self.layers[idx]
-                        layer.self_attn.layer_idx = idx
-                        pk, pv = (None, None) if is_final else captured_kv[idx]
-                        h = layer(
-                            h,
-                            doc_meta=None if is_final else doc_meta,
-                            past_k=pk,
-                            past_v=pv,
-                            **step_attn,
-                        )
-                    y_g = h.reshape(N, G, DH)
-                    is_wrap = (blk == n_blocks - 1) and (step < steps - 1)
-                    use_coda = (blk == n_blocks - 1) and (step == steps - 1)
-                    base_next = h0 if is_wrap else y_g
-                    M, u_g = self.bc50_blocks[blk](M, y_g, u.reshape(N, G, DH), base_next, use_coda=use_coda)
-                    u = u_g.reshape(bsz, seq_q, hidden)
-                    if is_wrap:
-                        u_wrap_ref = u.detach()
-        else:
-            M = torch.zeros((N, G, 4, DH), device=prelude.device, dtype=prelude.dtype)
-            u = prelude
-            for step in range(steps):
-                overwrite = share_last and (step > 0) and (past_key_values is not None)
-                for blk in range(n_blocks):
-                    h = u
-                    for offset in range(blk * bsize, (blk + 1) * bsize):
-                        idx = first + offset
-                        layer = self.layers[idx]
-                        layer.self_attn.layer_idx = idx if share_last else idx + step * core_len
-                        h = layer(h, overwrite_cache=overwrite, **attention)
-                    y_g = h.reshape(N, G, DH)
-                    is_wrap = (blk == n_blocks - 1) and (step < steps - 1)
-                    use_coda = (blk == n_blocks - 1) and (step == steps - 1)
-                    base_next = h0 if is_wrap else y_g
-                    M, u_g = self.bc50_blocks[blk](M, y_g, u.reshape(N, G, DH), base_next, use_coda=use_coda)
-                    u = u_g.reshape(bsz, seq_q, hidden)
-                    if is_wrap:
-                        u_wrap_ref = u.detach()
-
-        with torch.no_grad():
-            mf = M.float()
-            wrap_rms = float(u_wrap_ref.float().pow(2).mean().sqrt().item()) if u_wrap_ref is not None else 0.0
-            self._last_bc4_telemetry = (
-                float(prelude.float().pow(2).mean().sqrt().item()),
-                float(mf.pow(2).mean().sqrt().item()),
-                float(u.float().pow(2).mean().sqrt().item()),
-                wrap_rms,
-            )
+                keys: list[str] = [
+                    "bc8_attn_replace",
+                    "bc8_mlp_replace",
+                    "bc8_coda_replace",
+                    "bc8_coda_h0_w",
+                    "bc8_u_coda_rms",
+                    "bc8_m_rms",
+                ]
+                vals: list[torch.Tensor] = [
+                    (1.0 - attn_stack[:, 0].float().mean()) if attn_stack is not None else zero,
+                    (1.0 - mlp_stack[:, 0].float().mean()) if mlp_stack is not None else zero,
+                    (1.0 - coda_w[0].float()) if coda_w is not None else zero,
+                    coda_w[1].float() if coda_w is not None else zero,
+                    u.float().square().mean().sqrt(),
+                    M.float().square().mean().sqrt(),
+                ]
+                if use_depth_bias:
+                    _bl = self.bc8_b_layer.detach()
+                    if hasattr(_bl, "full_tensor"):
+                        _bl = _bl.full_tensor()
+                    keys.append("bc8_b_layer_rms")
+                    vals.append((depth_scale * _bl.float()).square().mean().sqrt().to(dev))
+                if use_step_phase:
+                    _bs = self.bc9_b_step.detach()
+                    if hasattr(_bs, "full_tensor"):
+                        _bs = _bs.full_tensor()
+                    keys.append("bc9_b_step_rms")
+                    vals.append((depth_scale * _bs.float()).square().mean().sqrt().to(dev))
+                    _sub_parts: list[torch.Tensor] = []
+                    for idx in range(first, last):
+                        _lyr = self.layers[idx]
+                        for _sn in ("bc9_attn_step", "bc9_mlp_step"):
+                            if hasattr(_lyr, _sn):
+                                _t = getattr(_lyr, _sn).detach()
+                                if hasattr(_t, "full_tensor"):
+                                    _t = _t.full_tensor()
+                                _sub_parts.append((read_scale * _t.float()).reshape(-1).to(dev))
+                    keys.append("bc9_sub_step_rms")
+                    vals.append(torch.cat(_sub_parts).square().mean().sqrt() if _sub_parts else zero)
+                if use_wrap_carry:
+                    _wc = self.bc9_wrap_carry.detach()
+                    if hasattr(_wc, "full_tensor"):
+                        _wc = _wc.full_tensor()
+                    _wcf = _wc.float().to(dev)
+                    _psi1_0, _ = bc10_step_phase(0, max(steps, 2))
+                    _psi1_1, _ = bc10_step_phase(1, max(steps, 3))
+                    keys.extend(("bc9_wrap_alpha0", "bc9_wrap_alpha1"))
+                    vals.extend((
+                        torch.tanh(wrap_scale * (_wcf[0] + _psi1_0 * _wcf[1])),
+                        torch.tanh(wrap_scale * (_wcf[0] + _psi1_1 * _wcf[1])),
+                    ))
+                keys.append("bc8_tau_mean")
+                vals.append(torch.cat(tau_parts).float().mean().to(dev) if tau_parts else zero)
+                packed = torch.stack(vals).cpu().tolist()
+                self._last_bc8_telemetry = {k: float(v) for k, v in zip(keys, packed)}
         return u
 
     def forward(
@@ -1572,9 +1101,40 @@ class LoopResModel(Qwen3Model):
             use_cache = self.config.use_cache
         if use_cache and cache is None:
             cache = DynamicCache()
+        past = cache.get_seq_length() if cache is not None else 0
+        seq_q = prelude.shape[1]
         if position_ids is None:
-            past = cache.get_seq_length() if cache is not None else 0
-            position_ids = (torch.arange(prelude.shape[1], device=prelude.device) + past).unsqueeze(0)
+            position_ids = (torch.arange(seq_q, device=prelude.device) + past).unsqueeze(0)
+
+        share_last = getattr(self.config, "kv_mode", "per_step") == "share_last"
+        eff_steps = self._resolve_active_steps()
+
+        # P0-2: Under Self-Live (`share_last`, `eff_steps > 1`), multi-token chunked continuation with non-empty
+        # prefix (`past > 0`, `seq_q > 1`) executes the exact token-by-token `overwrite_cache` recurrence.
+        if share_last and eff_steps > 1 and cache is not None and past > 0 and seq_q > 1:
+            work_cache = cache if use_cache else _clone_dynamic_cache(cache)
+            step_outs: list[torch.Tensor] = []
+            for t in range(seq_q):
+                mask_t = attention_mask
+                if attention_mask is not None:
+                    kv_end = past + t + 1
+                    if attention_mask.ndim == 2:
+                        mask_t = attention_mask[:, :kv_end]
+                    elif attention_mask.ndim == 4:
+                        mask_t = attention_mask[:, :, t : t + 1, :kv_end]
+                out_t = self.forward(
+                    inputs_embeds=prelude[:, t : t + 1, :],
+                    attention_mask=mask_t,
+                    position_ids=position_ids[:, t : t + 1],
+                    cache=work_cache,
+                    use_cache=True,
+                )
+                step_outs.append(out_t.last_hidden_state)
+            return BaseModelOutputWithPast(
+                last_hidden_state=torch.cat(step_outs, dim=1),
+                past_key_values=cache if use_cache else None,
+            )
+
         attention = {
             "position_ids": position_ids,
             "position_embeddings": self.rotary_emb(prelude, position_ids),
@@ -1595,142 +1155,128 @@ class LoopResModel(Qwen3Model):
 
         rmode = getattr(self.config, "residual_mode", "attn_res")
         if rmode == "clean_butterfly_res":
-            hidden_states = self._forward_bc10_core(prelude, attention, past_key_values, position_ids)
-            for layer in self.layers[last:]:
-                hidden_states = layer(hidden_states, **attention)
-            return BaseModelOutputWithPast(last_hidden_state=self.norm(hidden_states), past_key_values=past_key_values)
-        if rmode == "butterfly_cavity_bc80":
-            hidden_states = self._forward_bc8_core(prelude, attention, past_key_values, position_ids)
-            for layer in self.layers[last:]:
-                hidden_states = layer(hidden_states, **attention)
-            return BaseModelOutputWithPast(last_hidden_state=self.norm(hidden_states), past_key_values=past_key_values)
-        if rmode in ("butterfly_cavity_bc70", "butterfly_cavity_bc70_pure"):
-            hidden_states = self._forward_bc7_core(prelude, attention, past_key_values, position_ids)
-            for layer in self.layers[last:]:
-                hidden_states = layer(hidden_states, **attention)
-            return BaseModelOutputWithPast(last_hidden_state=self.norm(hidden_states), past_key_values=past_key_values)
-        if rmode == "butterfly_cavity_bc50":
-            hidden_states = self._forward_bc50_core(prelude, attention, past_key_values, position_ids)
-            for layer in self.layers[last:]:
-                hidden_states = layer(hidden_states, **attention)
-            return BaseModelOutputWithPast(last_hidden_state=self.norm(hidden_states), past_key_values=past_key_values)
-
-        share_last = getattr(self.config, "kv_mode", "per_step") == "share_last"
-        size = (last - first) // self.config.attn_res_blocks
-        seq_q = prelude.shape[1]
-
-        # -----------------------------------------------------------------------
-        # Pure Self-Live (`share_last`): 1-pass stop-grad Stage A + exact Stage B
-        # -----------------------------------------------------------------------
-        active_steps = int(getattr(self, "_active_steps", None) or self.config.steps)
-        if share_last and active_steps > 1 and (past_key_values is None or seq_q > 1):
-            doc_meta = build_packed_doc_meta(position_ids)
-            captured_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-            attn_no_cache = dict(attention)
-            attn_no_cache[_ATTN_CACHE_KW] = None
-
-            # Stage A: fast no-grad capture of final-step (t = L-1) post-RoPE KV C^(0)
-            saved_gc = [getattr(self.layers[i], "gradient_checkpointing", False) for i in range(first, last)]
-            try:
-                for i in range(first, last):
-                    self.layers[i].gradient_checkpointing = False
-                with torch.no_grad():
-                    win_a = [(prelude.detach(), self.prelude_key)]
-                    for step in range(active_steps):
-                        blks_a, h_a = [], None
-                        do_cap = step == active_steps - 1
-                        for index in range(first, last):
-                            self.layers[index].self_attn.layer_idx = index
-                            if not (index - first) % size:
-                                h_a = None
-                            res_a = self.layers[index](
-                                h_a,
-                                step=step,
-                                sources=(*win_a, *blks_a),
-                                update_key=self.update_keys[step][len(blks_a)],
-                                capture_kv=do_cap,
-                                **attn_no_cache,
-                            )
-                            if do_cap:
-                                h_a, kv_cap = res_a
-                                captured_kv[index] = kv_cap
-                            else:
-                                h_a = res_a
-                            if not (index + 1 - first) % size:
-                                blks_a.append((h_a, self.block_keys[step][len(blks_a)]))
-                        if step + 1 < active_steps:
-                            win_a += blks_a
-                            if step >= self.config.previous_step:
-                                del win_a[1 : 1 + self.config.attn_res_blocks]
-            finally:
-                for i, flag in zip(range(first, last), saved_gc):
-                    self.layers[i].gradient_checkpointing = flag
-
-            # Stage B: steps 0..L-2 use exact Self-Live FA2 against C^(0); final step L-1 uses live causal FA2
-            window = [(prelude, self.prelude_key)]
-            blocks: list[tuple[torch.Tensor, torch.Tensor]] = []
-            for step in range(active_steps):
-                blocks, hidden = [], None
-                is_final = step == active_steps - 1
-                step_attn = attention if (is_final and past_key_values is not None) else attn_no_cache
-                for index in range(first, last):
-                    self.layers[index].self_attn.layer_idx = index
-                    if not (index - first) % size:
-                        hidden = None
-                    pk, pv = (None, None) if is_final else captured_kv[index]
-                    hidden = self.layers[index](
-                        hidden,
-                        step=step,
-                        sources=(*window, *blocks),
-                        update_key=self.update_keys[step][len(blocks)],
-                        doc_meta=None if is_final else doc_meta,
-                        past_k=pk,
-                        past_v=pv,
-                        **step_attn,
-                    )
-                    if not (index + 1 - first) % size:
-                        blocks.append((hidden, self.block_keys[step][len(blocks)]))
-                if step + 1 < active_steps:
-                    window += blocks
-                    if step >= self.config.previous_step:
-                        del window[1 : 1 + self.config.attn_res_blocks]
+            hidden_states = self._forward_bc10_core(prelude, attention, past_key_values, position_ids, steps=eff_steps)
+        elif rmode == "butterfly_cavity_bc80":
+            hidden_states = self._forward_bc8_core(prelude, attention, past_key_values, position_ids, steps=eff_steps)
         else:
-            # Official per_step path OR single-token cached Self-Live decode OR active_steps == 1
-            window = [(prelude, self.prelude_key)]
-            blocks = []
-            for step in range(active_steps):
-                blocks, hidden = [], None
-                for index in range(first, last):
-                    self.layers[index].self_attn.layer_idx = index if share_last else index + step * (last - first)
-                    if not (index - first) % size:
-                        hidden = None
-                    hidden = self.layers[index](
-                        hidden,
-                        step=step,
-                        sources=(*window, *blocks),
-                        update_key=self.update_keys[step][len(blocks)],
-                        overwrite_cache=(share_last and past_key_values is not None and step > 0),
-                        **attention,
-                    )
-                    if not (index + 1 - first) % size:
-                        blocks.append((hidden, self.block_keys[step][len(blocks)]))
-                if step + 1 < active_steps:
-                    window += blocks
-                    if step >= self.config.previous_step:
-                        del window[1 : 1 + self.config.attn_res_blocks]
+            if not (1 <= eff_steps <= self.config.steps):
+                raise ValueError(f"attn_res active_steps={eff_steps} must be in [1, {self.config.steps}]")
+            size = (last - first) // self.config.attn_res_blocks
+            if share_last and eff_steps > 1 and (past_key_values is None or seq_q > 1):
+                doc_meta = build_packed_doc_meta(position_ids)
+                captured_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                attn_no_cache = dict(attention)
+                attn_no_cache[_ATTN_CACHE_KW] = None
 
-        hidden = loopres_read(
-            [*window, *blocks],
-            self.output_loop_key,
-            self.output_content_key,
-            self.output_content_norm,
+                # Stage A: fast no-grad capture of final-step (t = L-1) post-RoPE KV C^(0)
+                saved_gc = [getattr(self.layers[i], "gradient_checkpointing", False) for i in range(first, last)]
+                try:
+                    for i in range(first, last):
+                        self.layers[i].gradient_checkpointing = False
+                    with torch.no_grad():
+                        win_a = [(prelude.detach(), self.prelude_key)]
+                        for step in range(eff_steps):
+                            blks_a, h_a = [], None
+                            do_cap = step == eff_steps - 1
+                            for index in range(first, last):
+                                self.layers[index].self_attn.layer_idx = index
+                                if not (index - first) % size:
+                                    h_a = None
+                                res_a = self.layers[index](
+                                    h_a,
+                                    step=step,
+                                    sources=(*win_a, *blks_a),
+                                    update_key=self.update_keys[step][len(blks_a)],
+                                    capture_kv=do_cap,
+                                    **attn_no_cache,
+                                )
+                                if do_cap:
+                                    h_a, kv_cap = res_a
+                                    captured_kv[index] = kv_cap
+                                else:
+                                    h_a = res_a
+                                if not (index + 1 - first) % size:
+                                    blks_a.append((h_a, self.block_keys[step][len(blks_a)]))
+                            if step + 1 < eff_steps:
+                                win_a += blks_a
+                                if step >= self.config.previous_step:
+                                    del win_a[1 : 1 + self.config.attn_res_blocks]
+                finally:
+                    for i, flag in zip(range(first, last), saved_gc):
+                        self.layers[i].gradient_checkpointing = flag
+
+                # Stage B: steps 0..L-2 use exact Self-Live FA2 against C^(0); final step L-1 uses live causal FA2
+                window = [(prelude, self.prelude_key)]
+                blocks: list[tuple[torch.Tensor, torch.Tensor]] = []
+                for step in range(eff_steps):
+                    blocks, hidden = [], None
+                    is_final = step == eff_steps - 1
+                    step_attn = attention if (is_final and past_key_values is not None) else attn_no_cache
+                    for index in range(first, last):
+                        self.layers[index].self_attn.layer_idx = index
+                        if not (index - first) % size:
+                            hidden = None
+                        pk, pv = (None, None) if is_final else captured_kv[index]
+                        hidden = self.layers[index](
+                            hidden,
+                            step=step,
+                            sources=(*window, *blocks),
+                            update_key=self.update_keys[step][len(blocks)],
+                            doc_meta=None if is_final else doc_meta,
+                            past_k=pk,
+                            past_v=pv,
+                            **step_attn,
+                        )
+                        if not (index + 1 - first) % size:
+                            blocks.append((hidden, self.block_keys[step][len(blocks)]))
+                    if step + 1 < eff_steps:
+                        window += blocks
+                        if step >= self.config.previous_step:
+                            del window[1 : 1 + self.config.attn_res_blocks]
+            else:
+                # Official per_step path OR single-token cached Self-Live decode OR eff_steps == 1
+                window = [(prelude, self.prelude_key)]
+                blocks = []
+                for step in range(eff_steps):
+                    blocks, hidden = [], None
+                    for index in range(first, last):
+                        self.layers[index].self_attn.layer_idx = index if share_last else index + step * (last - first)
+                        if not (index - first) % size:
+                            hidden = None
+                        hidden = self.layers[index](
+                            hidden,
+                            step=step,
+                            sources=(*window, *blocks),
+                            update_key=self.update_keys[step][len(blocks)],
+                            overwrite_cache=(share_last and past_key_values is not None and step > 0),
+                            **attention,
+                        )
+                        if not (index + 1 - first) % size:
+                            blocks.append((hidden, self.block_keys[step][len(blocks)]))
+                    if step + 1 < eff_steps:
+                        window += blocks
+                        if step >= self.config.previous_step:
+                            del window[1 : 1 + self.config.attn_res_blocks]
+
+            hidden_states = loopres_read(
+                [*window, *blocks],
+                self.output_loop_key,
+                self.output_content_key,
+                self.output_content_norm,
+            )
+            if self.training and hasattr(self, "block_keys"):
+                z_root = sum(k.sum() for ks in (*self.block_keys, *self.update_keys) for k in ks)
+                hidden_states = hidden_states + 0.0 * z_root.to(hidden_states.dtype)
+
+        # P0-1: Dynamically set coda `layer_idx` for `eff_steps` across ALL modes before executing coda layers.
+        coda_offset = 0 if share_last else (eff_steps - 1) * (last - first)
+        for idx in range(last, len(self.layers)):
+            self.layers[idx].self_attn.layer_idx = idx + coda_offset
+            hidden_states = self.layers[idx](hidden_states, **attention)
+        return BaseModelOutputWithPast(
+            last_hidden_state=self.norm(hidden_states),
+            past_key_values=cache if use_cache else None,
         )
-        if self.training and hasattr(self, "block_keys"):
-            z_root = sum(k.sum() for ks in (*self.block_keys, *self.update_keys) for k in ks)
-            hidden = hidden + 0.0 * z_root.to(hidden.dtype)
-        for layer in self.layers[last:]:
-            hidden = layer(hidden, **attention)
-        return BaseModelOutputWithPast(last_hidden_state=self.norm(hidden), past_key_values=cache if use_cache else None)
 
 
 class LoopResForCausalLM(Qwen3ForCausalLM):
@@ -1739,14 +1285,6 @@ class LoopResForCausalLM(Qwen3ForCausalLM):
     config_class = LoopResConfig
 
     def _init_weights(self, module: nn.Module) -> None:
-        if isinstance(module, CleanButterflyRes):
-            if not getattr(module.b_base, "_is_hf_initialized", False):
-                module.reset_parameters()
-            return
-        if isinstance(module, (ButterflyCavity50Block, ButterflyCavity70PureBlock)):
-            if not getattr(module.b_ctrl, "_is_hf_initialized", False):
-                module.reset_parameters()
-            return
         self.model._init_weights(module)
 
     def __init__(self, config: LoopResConfig) -> None:
@@ -1793,13 +1331,11 @@ def init_missing_loopres_params(model: nn.Module, missing_keys: list[str], seed:
                     elif mod.shared_bank_gate and f"{mname}.A_slot" in missing_set:
                         mod.A_slot.fill_(0.25)
                         mod.A_slot[0] = 1.0
-                elif isinstance(mod, (ButterflyCavity50Block, ButterflyCavity70PureBlock)):
+                elif isinstance(mod, ButterflyCavity50Block):
                     if f"{mname}.b_ctrl" in missing_set:
                         mod.reset_parameters()
             for bname, buf in model.named_buffers():
-                if bname in missing_set and bname.endswith("bc7_k_slots"):
-                    buf.copy_(make_bc7_k_slots(buf.shape[-1], seed=0).to(device=buf.device, dtype=buf.dtype))
-                elif bname in missing_set and bname.endswith("bc8_k_slots"):
+                if bname in missing_set and bname.endswith("bc8_k_slots"):
                     buf.copy_(
                         make_bc8_k_slots(buf.shape[-1], rows=buf.shape[0], seed=42).to(device=buf.device, dtype=buf.dtype)
                     )

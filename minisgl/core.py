@@ -22,10 +22,6 @@ class SamplingParams:
     presence_penalty: float = 0.0
     # Seeds the request's own sampling stream, apart from every other request's and the batch it rides.
     seed: int | None = None
-    # If > 0, return exact sampled_logp and top-K log-probabilities per generated token (for Score Centering RLVR).
-    return_topk_logp: int = 0
-    # If True, keep the terminating stop/EOS token in output_ids & logp arrays (required for RLVR EOS credit).
-    include_stop_token: bool = False
 
     @property
     def is_greedy(self) -> bool:

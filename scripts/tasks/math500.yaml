@@ -1,3 +1,0 @@
-include: _math_template_yaml
-task: loopres_math500
-dataset_path: HuggingFaceH4/MATH-500

@@ -166,9 +166,6 @@ class Scheduler(SchedulerIOMixin):
         batch, fwd_out = last_data[0].batch, last_data[1]
         next_tokens_cpu = fwd_out.next_tokens_cpu
         fwd_out.copy_done_event.synchronize()
-        slp_cpu = fwd_out.sampled_logp_cpu.tolist() if fwd_out.sampled_logp_cpu is not None else None
-        tids_cpu = fwd_out.topk_ids_cpu.tolist() if fwd_out.topk_ids_cpu is not None else None
-        tlp_cpu = fwd_out.topk_logp_cpu.tolist() if fwd_out.topk_logp_cpu is not None else None
         reply: List[DetokenizeMsg] = []
         new_finished_reqs: Set[Req] = set()
         with self.cache_manager.lazy_free_region():
@@ -187,20 +184,7 @@ class Scheduler(SchedulerIOMixin):
                     finished = finished or self.repeat_check(req.uid, req.generated)
                     if finished:
                         self.repeat_check.forget(req.uid)
-                k_req = int(req.sampling_params.return_topk_logp)
-                if k_req > 0 and slp_cpu is not None:
-                    reply.append(
-                        DetokenizeMsg(
-                            uid=req.uid,
-                            next_token=next_token,
-                            finished=finished,
-                            sampled_logp=float(slp_cpu[i]),
-                            topk_ids=tids_cpu[i][:k_req],
-                            topk_logp=tlp_cpu[i][:k_req],
-                        )
-                    )
-                else:
-                    reply.append(DetokenizeMsg(uid=req.uid, next_token=next_token, finished=finished))
+                reply.append(DetokenizeMsg(uid=req.uid, next_token=next_token, finished=finished))
 
                 if finished:
                     self.decode_manager.remove_req(req)

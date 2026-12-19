@@ -7,7 +7,7 @@ Eliminates ~1,200 unfused eager PyTorch CUDA kernel launches/step in MiniSGL dec
   - Exact 2-stage SO(4) Givens butterfly rotation
   - Exact SqrtNorm (p=0.5) write delta `delta * (mean(delta^2) + 1e-5)^(-0.25)`
   - Cavity update `M_out = sigmoid(a) * rot + 0.5 * w * delta_eff`
-  - Readout `u_out = base_next + sum_s (0.5 * r_s * M_out_s)` (or pass-through when `UNIFIED_READ=True`)
+  - Readout `u_out = base_next + sum_s (0.5 * r_s * M_out_s)`
   - In-register post-quantization `CavityRMSNorm(M_out)` written directly into `S_hat[:, 1:5]`
 
 100% CUDA-Graph safe (zero host-device syncs, static shapes per graph capture).
@@ -48,13 +48,13 @@ if HAS_TRITON:
         tl.store(out_ptr + base + offs, xv * tl.math.rsqrt(ms), mask=mask)
 
     @triton.jit
-    def _geo_ctrl_j(c_ptr, w_ptr, gm0, gm1, gm2, gm3, j: tl.constexpr, C: tl.constexpr):
+    def _geo_ctrl_j(c_ptr, w_ptr, gm0, gm1, gm2, gm3, j: tl.constexpr):
         return (
             tl.load(c_ptr + j).to(tl.float32)
-            + gm0 * tl.load(w_ptr + 0 * C + j).to(tl.float32)
-            + gm1 * tl.load(w_ptr + 1 * C + j).to(tl.float32)
-            + gm2 * tl.load(w_ptr + 2 * C + j).to(tl.float32)
-            + gm3 * tl.load(w_ptr + 3 * C + j).to(tl.float32)
+            + gm0 * tl.load(w_ptr + 0 * 16 + j).to(tl.float32)
+            + gm1 * tl.load(w_ptr + 1 * 16 + j).to(tl.float32)
+            + gm2 * tl.load(w_ptr + 2 * 16 + j).to(tl.float32)
+            + gm3 * tl.load(w_ptr + 3 * 16 + j).to(tl.float32)
         )
 
     @triton.jit
@@ -69,7 +69,7 @@ if HAS_TRITON:
         u_in_ptr,
         base_ptr,
         c_static_ptr,
-        aux_ptr,  # MODE=1: W_geo [4, C] f32 | MODE=2: ctrl_dyn [N, C] f32 | MODE=3: W_y_T [C, D] f32 | MODE=0: dummy
+        aux_ptr,  # MODE=1: W_geo [4, 16] f32 | MODE=2: ctrl_dyn [N, 16] f32 | MODE=3: W_y_T [16, D] f32 | MODE=0: dummy
         M_out_ptr,
         u_out_ptr,
         S_hat_ptr,
@@ -78,9 +78,7 @@ if HAS_TRITON:
         init_theta,
         DH: tl.constexpr,
         BLOCK_D: tl.constexpr,
-        CTRL_DIM: tl.constexpr,  # 16 (standard) or 12 (unified_read)
         MODE: tl.constexpr,  # 0=static, 1=geo_gate, 2=ext_ctrl_dyn, 3=inline_W_y_T
-        UNIFIED_READ: tl.constexpr,
         USE_THETA_SCALE: tl.constexpr,
     ):
         """1-kernel fused BC-10 SO(4) cavity update + in-register CavityRMSNorm(M_out) bank update."""
@@ -97,12 +95,7 @@ if HAS_TRITON:
         yv = tl.load(y_ptr + base_d + offs, mask=mask, other=0.0).to(tl.float32)
         uv = tl.load(u_in_ptr + base_d + offs, mask=mask, other=0.0).to(tl.float32)
 
-        r0_c = 0.0
-        r1_c = 0.0
-        r2_c = 0.0
-        r3_c = 0.0
-
-        # Evaluate 16 (or 12) controller scalars
+        # Evaluate 16 controller scalars
         if MODE == 1:
             # BC-10E geo_gate: match BF16/FP16 y_hat_t and torch.bmm(m_hat_t, y_hat_t) quantization
             y_dtype = y_ptr.dtype.element_ty
@@ -118,23 +111,22 @@ if HAS_TRITON:
             gm2 = tl.sum(mh2 * y_hat_q, axis=0).to(y_dtype).to(tl.float32) * inv_d
             gm3 = tl.sum(mh3 * y_hat_q, axis=0).to(y_dtype).to(tl.float32) * inv_d
 
-            t0 = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 0, CTRL_DIM)
-            t1 = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 1, CTRL_DIM)
-            t2 = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 2, CTRL_DIM)
-            t3 = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 3, CTRL_DIM)
-            a0_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 4, CTRL_DIM)
-            a1_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 5, CTRL_DIM)
-            a2_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 6, CTRL_DIM)
-            a3_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 7, CTRL_DIM)
-            w0_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 8, CTRL_DIM)
-            w1_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 9, CTRL_DIM)
-            w2_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 10, CTRL_DIM)
-            w3_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 11, CTRL_DIM)
-            if not UNIFIED_READ:
-                r0_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 12, CTRL_DIM)
-                r1_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 13, CTRL_DIM)
-                r2_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 14, CTRL_DIM)
-                r3_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 15, CTRL_DIM)
+            t0 = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 0)
+            t1 = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 1)
+            t2 = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 2)
+            t3 = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 3)
+            a0_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 4)
+            a1_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 5)
+            a2_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 6)
+            a3_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 7)
+            w0_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 8)
+            w1_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 9)
+            w2_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 10)
+            w3_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 11)
+            r0_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 12)
+            r1_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 13)
+            r2_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 14)
+            r3_c = _geo_ctrl_j(c_static_ptr, aux_ptr, gm0, gm1, gm2, gm3, 15)
         elif MODE == 3:
             # BC-10D/F dynamic_y small-N inline W_y_T: 1 single kernel, zero cuBLAS launch, W_y_T in L2!
             y_ms = tl.sum(yv * yv, axis=0) / DH + 1e-5
@@ -151,14 +143,13 @@ if HAS_TRITON:
             w1_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 9, DH)
             w2_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 10, DH)
             w3_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 11, DH)
-            if not UNIFIED_READ:
-                r0_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 12, DH)
-                r1_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 13, DH)
-                r2_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 14, DH)
-                r3_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 15, DH)
+            r0_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 12, DH)
+            r1_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 13, DH)
+            r2_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 14, DH)
+            r3_c = _wy_ctrl_j(c_static_ptr, aux_ptr, y_hat, offs, mask, 15, DH)
         elif MODE == 2:
-            # External precomputed ctrl_dyn [N, C] (large-N dynamic_y prefill or BC-10H shared_bank_gate)
-            base_c = pid * CTRL_DIM
+            # External precomputed ctrl_dyn [N, 16] (large-N dynamic_y prefill or BC-10H shared_bank_gate)
+            base_c = pid * 16
             t0 = tl.load(c_static_ptr + 0).to(tl.float32) + tl.load(aux_ptr + base_c + 0).to(tl.float32)
             t1 = tl.load(c_static_ptr + 1).to(tl.float32) + tl.load(aux_ptr + base_c + 1).to(tl.float32)
             t2 = tl.load(c_static_ptr + 2).to(tl.float32) + tl.load(aux_ptr + base_c + 2).to(tl.float32)
@@ -171,13 +162,12 @@ if HAS_TRITON:
             w1_c = tl.load(c_static_ptr + 9).to(tl.float32) + tl.load(aux_ptr + base_c + 9).to(tl.float32)
             w2_c = tl.load(c_static_ptr + 10).to(tl.float32) + tl.load(aux_ptr + base_c + 10).to(tl.float32)
             w3_c = tl.load(c_static_ptr + 11).to(tl.float32) + tl.load(aux_ptr + base_c + 11).to(tl.float32)
-            if not UNIFIED_READ:
-                r0_c = tl.load(c_static_ptr + 12).to(tl.float32) + tl.load(aux_ptr + base_c + 12).to(tl.float32)
-                r1_c = tl.load(c_static_ptr + 13).to(tl.float32) + tl.load(aux_ptr + base_c + 13).to(tl.float32)
-                r2_c = tl.load(c_static_ptr + 14).to(tl.float32) + tl.load(aux_ptr + base_c + 14).to(tl.float32)
-                r3_c = tl.load(c_static_ptr + 15).to(tl.float32) + tl.load(aux_ptr + base_c + 15).to(tl.float32)
+            r0_c = tl.load(c_static_ptr + 12).to(tl.float32) + tl.load(aux_ptr + base_c + 12).to(tl.float32)
+            r1_c = tl.load(c_static_ptr + 13).to(tl.float32) + tl.load(aux_ptr + base_c + 13).to(tl.float32)
+            r2_c = tl.load(c_static_ptr + 14).to(tl.float32) + tl.load(aux_ptr + base_c + 14).to(tl.float32)
+            r3_c = tl.load(c_static_ptr + 15).to(tl.float32) + tl.load(aux_ptr + base_c + 15).to(tl.float32)
         else:
-            # MODE == 0: Static BC-10A/B/C/G
+            # MODE == 0: Static BC-10A/G
             t0 = tl.load(c_static_ptr + 0).to(tl.float32)
             t1 = tl.load(c_static_ptr + 1).to(tl.float32)
             t2 = tl.load(c_static_ptr + 2).to(tl.float32)
@@ -190,11 +180,10 @@ if HAS_TRITON:
             w1_c = tl.load(c_static_ptr + 9).to(tl.float32)
             w2_c = tl.load(c_static_ptr + 10).to(tl.float32)
             w3_c = tl.load(c_static_ptr + 11).to(tl.float32)
-            if not UNIFIED_READ:
-                r0_c = tl.load(c_static_ptr + 12).to(tl.float32)
-                r1_c = tl.load(c_static_ptr + 13).to(tl.float32)
-                r2_c = tl.load(c_static_ptr + 14).to(tl.float32)
-                r3_c = tl.load(c_static_ptr + 15).to(tl.float32)
+            r0_c = tl.load(c_static_ptr + 12).to(tl.float32)
+            r1_c = tl.load(c_static_ptr + 13).to(tl.float32)
+            r2_c = tl.load(c_static_ptr + 14).to(tl.float32)
+            r3_c = tl.load(c_static_ptr + 15).to(tl.float32)
 
         if USE_THETA_SCALE:
             t0 = init_theta + theta_scale * (t0 - init_theta)
@@ -246,10 +235,9 @@ if HAS_TRITON:
         tl.store(M_out_ptr + base_m + 2 * DH + offs, n2, mask=mask)
         tl.store(M_out_ptr + base_m + 3 * DH + offs, n3, mask=mask)
 
-        if not UNIFIED_READ:
-            bv = tl.load(base_ptr + base_d + offs, mask=mask, other=0.0).to(tl.float32)
-            u_out = bv + (0.5 * r0_c) * n0 + (0.5 * r1_c) * n1 + (0.5 * r2_c) * n2 + (0.5 * r3_c) * n3
-            tl.store(u_out_ptr + base_d + offs, u_out, mask=mask)
+        bv = tl.load(base_ptr + base_d + offs, mask=mask, other=0.0).to(tl.float32)
+        u_out = bv + (0.5 * r0_c) * n0 + (0.5 * r1_c) * n1 + (0.5 * r2_c) * n2 + (0.5 * r3_c) * n3
+        tl.store(u_out_ptr + base_d + offs, u_out, mask=mask)
 
         # In-register CavityRMSNorm(M_out) matching post-store BF16/FP16 quantization bit-for-bit!
         m_dtype = M_out_ptr.dtype.element_ty
@@ -281,6 +269,7 @@ def clean_butterfly_cavity_infer_bank(
     unified_read: bool = False,
     W_y_f32: Optional[torch.Tensor] = None,
     W_y_T_f32: Optional[torch.Tensor] = None,
+    W_y_dt: Optional[torch.Tensor] = None,
     W_geo_f32: Optional[torch.Tensor] = None,
     A_slot_f32: Optional[torch.Tensor] = None,
     theta_scale: float = 1.0,
@@ -293,6 +282,8 @@ def clean_butterfly_cavity_infer_bank(
     Updates `S_hat[:, 1:5]` in-place (`S_hat[:, 0]` is preserved untouched from `bc50_init_bank_infer`).
     Returns `(M_out, u_out)`.
     """
+    if unified_read:
+        raise ValueError("clean_butterfly_unified_read=True is no longer supported")
     N, S, D = M_in.shape
     assert S == 4, f"Fused BC-10 Triton kernel requires S=4, got {S}"
     assert HAS_TRITON and M_in.is_cuda and M_in.dtype != torch.float64 and y.dtype != torch.float64
@@ -310,23 +301,20 @@ def clean_butterfly_cavity_infer_bank(
 
     if M_out is None:
         M_out = torch.empty_like(M_in)
-    if unified_read:
-        u_out_t = base_next
-    else:
-        u_out_t = torch.empty_like(y) if u_out is None else u_out
+    u_out_t = torch.empty_like(y) if u_out is None else u_out
 
     if N == 0:
         return M_out, u_out_t
 
     BLOCK_D = triton.next_power_of_2(D)
-    ctrl_dim = 12 if unified_read else 16
     use_theta_scale = float(theta_scale) != 1.0
+    has_wy = (W_y_f32 is not None) or (W_y_dt is not None)
 
-    if W_geo_f32 is not None and W_y_f32 is None:
+    if W_geo_f32 is not None and not has_wy:
         # BC-10E: pure 1-kernel geo_gate, zero H-dim GEMM!
         mode = 1
         aux = W_geo_f32
-    elif W_y_f32 is not None and A_slot_f32 is None and W_geo_f32 is None:
+    elif has_wy and A_slot_f32 is None and W_geo_f32 is None:
         # BC-10D/F: dynamic_y
         if N <= 128 and W_y_T_f32 is not None:
             # Small-N decode: 1 single kernel with inline W_y_T in L2 cache!
@@ -336,35 +324,41 @@ def clean_butterfly_cavity_infer_bank(
             # Large-N prefill: 1 Triton RMSNorm + 1 cuBLAS GEMM + 1 fused cavity+bank kernel
             y_hat_f32 = torch.empty((N, D), device=y.device, dtype=torch.float32)
             _bc10_rmsnorm_f32_kernel[(N,)](y, y_hat_f32, N, DH=D, BLOCK_D=BLOCK_D)
-            aux = torch.mm(y_hat_f32, W_y_f32)
+            wy_f = W_y_f32 if W_y_f32 is not None else W_y_dt.float()
+            aux = torch.mm(y_hat_f32, wy_f)
             mode = 2
-    elif W_y_f32 is not None and A_slot_f32 is not None:
-        # BC-10H: shared_bank_gate (W_y + A_slot, optional W_geo)
+    elif has_wy and A_slot_f32 is not None:
+        # BC-10H: shared_bank_gate (1 batched [N*5, D] @ [D, 16] GEMM, optional W_geo)
         dt = y.dtype
         y_hat_f32 = torch.empty((N, D), device=y.device, dtype=torch.float32)
         _bc10_rmsnorm_f32_kernel[(N,)](y, y_hat_f32, N, DH=D, BLOCK_D=BLOCK_D)
         y_hat_t = y_hat_f32.to(dt)
-        w_t = W_y_f32.to(dt)
-        ctrl_dyn = torch.mm(y_hat_t, w_t).float() * A_slot_f32[0]
+        if W_y_dt is not None:
+            w_t = W_y_dt if W_y_dt.dtype == dt else W_y_dt.to(dt)
+        else:
+            assert W_y_f32 is not None
+            w_t = W_y_f32 if W_y_f32.dtype == dt else W_y_f32.to(dt)
         m_hat_t = S_hat[:, 1:5]
-        for s_i in range(4):
-            ctrl_dyn = ctrl_dyn + torch.mm(m_hat_t[:, s_i, :], w_t).float() * A_slot_f32[s_i + 1]
+        cat_in = torch.cat([y_hat_t.unsqueeze(1), m_hat_t], dim=1)
+        proj = torch.mm(cat_in.reshape(N * 5, D), w_t).view(N, 5, 16).float()
+        ctrl_dyn = (proj * A_slot_f32.unsqueeze(0)).sum(dim=1)
         if W_geo_f32 is not None:
             g_match = torch.bmm(m_hat_t, y_hat_t.unsqueeze(-1)).squeeze(-1).float() * (1.0 / float(D))
             ctrl_dyn = ctrl_dyn + torch.mm(g_match, W_geo_f32)
         aux = ctrl_dyn.contiguous()
         mode = 2
-    elif W_y_f32 is not None and W_geo_f32 is not None:
+    elif has_wy and W_geo_f32 is not None:
         # Combined dynamic_y + geo_gate
         dt = y.dtype
         y_hat_f32 = torch.empty((N, D), device=y.device, dtype=torch.float32)
         _bc10_rmsnorm_f32_kernel[(N,)](y, y_hat_f32, N, DH=D, BLOCK_D=BLOCK_D)
-        ctrl_dyn = torch.mm(y_hat_f32, W_y_f32)
+        wy_f = W_y_f32 if W_y_f32 is not None else W_y_dt.float()
+        ctrl_dyn = torch.mm(y_hat_f32, wy_f)
         g_match = torch.bmm(S_hat[:, 1:5], y_hat_f32.to(dt).unsqueeze(-1)).squeeze(-1).float() * (1.0 / float(D))
         aux = (ctrl_dyn + torch.mm(g_match, W_geo_f32)).contiguous()
         mode = 2
     else:
-        # Static BC-10A/B/C/G
+        # Static BC-10A/G
         mode = 0
         aux = c_static_f32
 
@@ -383,9 +377,7 @@ def clean_butterfly_cavity_infer_bank(
         float(init_theta),
         DH=D,
         BLOCK_D=BLOCK_D,
-        CTRL_DIM=ctrl_dim,
         MODE=mode,
-        UNIFIED_READ=bool(unified_read),
         USE_THETA_SCALE=use_theta_scale,
     )
     return M_out, u_out_t

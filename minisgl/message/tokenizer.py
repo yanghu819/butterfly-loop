@@ -29,9 +29,6 @@ class DetokenizeMsg(BaseTokenizerMsg):
     uid: int
     next_token: int
     finished: bool
-    sampled_logp: float | None = None
-    topk_ids: List[int] | None = None
-    topk_logp: List[float] | None = None
 
 
 @dataclass

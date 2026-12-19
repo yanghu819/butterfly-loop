@@ -1,11 +1,11 @@
-"""CleanButterflyRes (BC-10): Minimal Orthogonal Butterfly Cavity + Cosine-Softmax Pre-Norm Read.
+"""CleanButterflyRes (BC-10): Minimal Orthogonal SO(4) Butterfly Cavity + Cosine-Softmax Pre-Norm Read.
 
-One self-contained textbook module supporting all 4 Wave-1 variants via 3 orthogonal switches
-(zero K_slots, zero p_sub in R^H, zero sqrt(H) forward multipliers, zero train.py backward hooks):
-  - BC-10A (slots=4, unified_read=False, dynamic_y=False): Static SO(4) cavity + signed r_core
-  - BC-10B (slots=4, unified_read=True,  dynamic_y=False): Unified SO(4) read-only cavity (intra y, wrap Read)
-  - BC-10C (slots=2, unified_read=False, dynamic_y=False): Static Euler SO(2) cavity + signed r_core
-  - BC-10D (slots=4, unified_read=False, dynamic_y=True):  Dynamic y-gated SO(4) cavity (+W_y in R^{H x C})
+Self-contained textbook module supporting BC-10 SO(4) variants (`slots=4`, `unified_read=False`,
+zero K_slots, zero p_sub in R^H, zero sqrt(H) forward multipliers, zero train.py backward hooks):
+  - BC-10A / BC-10G: Static SO(4) cavity + signed r_core
+  - BC-10D / BC-10F: Dynamic y-gated SO(4) cavity (+W_y in R^{H x 16})
+  - BC-10E:          Geometric slot-alignment gated SO(4) cavity (+W_geo in R^{4 x 16})
+  - BC-10H:          Shared-bank dynamic + geometric gated SO(4) cavity (+W_y, +W_geo, +A_slot in R^{5 x 16})
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from typing import Any, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 try:
     import triton
@@ -55,14 +54,15 @@ class _GradScaleFn(torch.autograd.Function):
 
 
 def clean_butterfly_build_bank(h0: torch.Tensor, M: torch.Tensor) -> torch.Tensor:
-    """Build differentiable bank S_hat = [RMSNorm(h_0), CavityRMSNorm(M)] in R^{N x (S+1) x D}.
+    """Build differentiable bank S_hat = [RMSNorm(h_0), CavityRMSNorm(M)] in R^{N x 5 x D}.
 
     CavityRMSNorm(M) = M * rsqrt(mean(M^2, dim=(-2, -1)) + 1e-2) is C-infinity smooth at M = 0
     (exact 0 forward, finite Jacobian 10*I backward — zero NaN/Inf at step 0!).
     """
     N, S, D = M.shape
+    assert S == 4, f"clean_butterfly_slots must be 4, got {S}"
     h0_2d = h0.contiguous().view(N, D)
-    if HAS_TRITON and h0_2d.is_cuda and S == 4 and h0_2d.dtype != torch.float64 and M.dtype != torch.float64:
+    if HAS_TRITON and h0_2d.is_cuda and h0_2d.dtype != torch.float64 and M.dtype != torch.float64:
         return _BC50NormPackFn.apply(h0_2d.view(N, 1, D), M.contiguous().view(N, 1, 4, D)).view(N, 5, D)
     acc_dt = torch.float64 if (h0_2d.dtype == torch.float64 or M.dtype == torch.float64) else torch.float32
     h0_f = h0_2d.to(acc_dt)
@@ -175,21 +175,14 @@ def clean_butterfly_read(
     is_coda: bool = False,
     stats_out: Optional[Any] = None,
 ) -> torch.Tensor:
-    """Unified Cosine-Softmax Pre-Norm Read (dispatches S=4 CUDA to fused Triton, S=2/CPU/FP64 to ref)."""
+    """Unified Cosine-Softmax Pre-Norm Read (dispatches CUDA to fused Triton, CPU/FP64 to ref)."""
+    assert bank.shape[1] == 5, f"Expected 5-slot bank (slots=4), got {bank.shape}"
     orig_shape = h.shape
     D = orig_shape[-1]
     h_2d = h.reshape(-1, D)
     scale_2d = scale_or_ref.reshape(-1, D) if is_coda else scale_or_ref
-    if HAS_TRITON and h_2d.is_cuda and h_2d.dtype != torch.float64 and bank.shape[1] == 5:
+    if HAS_TRITON and h_2d.is_cuda and h_2d.dtype != torch.float64:
         return _CleanCosRead4Fn.apply(h_2d, bank, p, scale_2d, float(eps), bool(is_coda), stats_out).view(orig_shape)
-    if h_2d.is_cuda and torch.is_grad_enabled() and h_2d.dtype != torch.float64:
-        recorded = [False]
-        def _run(h_i, b_i, p_i, s_i):
-            st = stats_out if (stats_out is not None and not recorded[0]) else None
-            if st is not None:
-                recorded[0] = True
-            return clean_butterfly_read_ref(h_i, b_i, p_i, s_i, eps=eps, is_coda=is_coda, stats_out=st)
-        return grad_checkpoint(_run, h_2d, bank, p, scale_2d, use_reentrant=False).view(orig_shape)
     return clean_butterfly_read_ref(h, bank, p, scale_or_ref, eps=eps, is_coda=is_coda, stats_out=stats_out)
 
 
@@ -202,30 +195,26 @@ def clean_butterfly_read_infer(
     is_coda: bool = False,
 ) -> torch.Tensor:
     """Inference-only pre-folded Cosine-Softmax Read (100% CUDA-graph safe for MiniSGL)."""
-    if HAS_TRITON and h.is_cuda and h.dtype != torch.float64 and bank.shape[1] == 5:
+    assert bank.shape[1] == 5, f"Expected 5-slot bank (slots=4), got {bank.shape}"
+    if HAS_TRITON and h.is_cuda and h.dtype != torch.float64:
         return bc80_cos_sm6_prefolded(h, bank, p_f32, scale_or_ref, b_h_init=0.0, eps=eps, is_coda=is_coda)
     return clean_butterfly_read_ref(h, bank, p_f32, scale_or_ref, eps=eps, is_coda=is_coda)
 
 
 def _rotate_slots(M: torch.Tensor, theta: torch.Tensor) -> torch.Tensor:
-    """Exact orthogonal SO(4) 2-stage Givens butterfly or SO(2) Euler complex rotation."""
-    S = M.shape[1]
-    if S == 4:
-        m0, m1, m2, m3 = M.unbind(dim=1)
-        c0, s0 = torch.cos(theta[:, 0:1]), torch.sin(theta[:, 0:1])
-        c1, s1 = torch.cos(theta[:, 1:2]), torch.sin(theta[:, 1:2])
-        a0, a1 = c0 * m0 - s0 * m1, s0 * m0 + c0 * m1
-        a2, a3 = c1 * m2 - s1 * m3, s1 * m2 + c1 * m3
-        c2, s2 = torch.cos(theta[:, 2:3]), torch.sin(theta[:, 2:3])
-        c3, s3 = torch.cos(theta[:, 3:4]), torch.sin(theta[:, 3:4])
-        return torch.stack(
-            (c2 * a0 - s2 * a2, c3 * a1 - s3 * a3, s2 * a0 + c2 * a2, s3 * a1 + c3 * a3), dim=1
-        )
-    if S == 2:
-        m0, m1 = M.unbind(dim=1)
-        c0, s0 = torch.cos(theta[:, 0:1]), torch.sin(theta[:, 0:1])
-        return torch.stack((c0 * m0 - s0 * m1, s0 * m0 + c0 * m1), dim=1)
-    raise ValueError(f"Unsupported clean_butterfly_slots={S}; expected 2 or 4")
+    """Exact orthogonal SO(4) 2-stage Givens butterfly rotation."""
+    if M.shape[1] != 4:
+        raise ValueError(f"clean_butterfly_slots must be 4, got {M.shape[1]}")
+    m0, m1, m2, m3 = M.unbind(dim=1)
+    c0, s0 = torch.cos(theta[:, 0:1]), torch.sin(theta[:, 0:1])
+    c1, s1 = torch.cos(theta[:, 1:2]), torch.sin(theta[:, 1:2])
+    a0, a1 = c0 * m0 - s0 * m1, s0 * m0 + c0 * m1
+    a2, a3 = c1 * m2 - s1 * m3, s1 * m2 + c1 * m3
+    c2, s2 = torch.cos(theta[:, 2:3]), torch.sin(theta[:, 2:3])
+    c3, s3 = torch.cos(theta[:, 3:4]), torch.sin(theta[:, 3:4])
+    return torch.stack(
+        (c2 * a0 - s2 * a2, c3 * a1 - s3 * a3, s2 * a0 + c2 * a2, s3 * a1 + c3 * a3), dim=1
+    )
 
 
 def clean_butterfly_cavity_step(
@@ -243,11 +232,13 @@ def clean_butterfly_cavity_step(
     theta_scale: float = 1.0,
     init_theta: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Core CleanButterflyRes cavity update (~20 lines of pure math, exact SqrtNorm p=0.5)."""
+    """Core CleanButterflyRes SO(4) cavity update (~20 lines of pure math, exact SqrtNorm p=0.5)."""
+    if unified_read:
+        raise ValueError("clean_butterfly_unified_read=True is no longer supported")
+    if M.shape[1] != 4:
+        raise ValueError(f"clean_butterfly_slots must be 4, got {M.shape[1]}")
     dt = y.dtype
     acc_dt = torch.float64 if (dt == torch.float64 or M.dtype == torch.float64) else torch.float32
-    S = M.shape[1]
-    n_theta = 4 if S == 4 else 1
     yf = y.to(acc_dt)
     ctrl = c_static.to(acc_dt).unsqueeze(0)
     if W_y is not None or W_geo is not None:
@@ -268,9 +259,11 @@ def clean_butterfly_cavity_step(
                 assert m_hat_t is not None and y_hat_t is not None
                 a_f = A_slot.to(acc_dt)
                 w_t = w_eff.to(dt)
-                ctrl_dyn = torch.mm(y_hat_t, w_t).to(acc_dt) * a_f[0]
-                for s in range(S):
-                    ctrl_dyn = ctrl_dyn + torch.mm(m_hat_t[:, s, :], w_t).to(acc_dt) * a_f[s + 1]
+                N, D = y_hat_t.shape
+                C = w_t.shape[1]
+                cat_in = torch.cat([y_hat_t.unsqueeze(1), m_hat_t], dim=1)
+                proj = torch.mm(cat_in.reshape(N * 5, D), w_t).view(N, 5, C).to(acc_dt)
+                ctrl_dyn = (proj * a_f.unsqueeze(0)).sum(dim=1)
                 ctrl = ctrl + ctrl_dyn
             else:
                 ctrl = ctrl + torch.matmul(y_hat, w_eff.to(acc_dt))
@@ -280,20 +273,17 @@ def clean_butterfly_cavity_step(
                 1.0 / float(yf.shape[-1])
             )
             ctrl = ctrl + torch.matmul(g_match, W_geo.to(acc_dt))
-    theta = ctrl[:, :n_theta]
+    theta = ctrl[:, :4]
     if theta_scale != 1.0:
         theta = float(init_theta) + float(theta_scale) * (theta - float(init_theta))
     rot = _rotate_slots(M.to(acc_dt), theta)
-    g = torch.sigmoid(ctrl[:, n_theta : n_theta + S])
-    w = 0.5 * ctrl[:, n_theta + S : n_theta + 2 * S]
+    g = torch.sigmoid(ctrl[:, 4:8])
+    w = 0.5 * ctrl[:, 8:12]
     delta = yf - u_in.to(acc_dt)
     delta_eff = delta * (delta.square().mean(dim=-1, keepdim=True) + 1e-5).pow(-0.25)
     M_out = g.unsqueeze(-1) * rot + w.unsqueeze(-1) * delta_eff.unsqueeze(1)
-    if unified_read:
-        u_out = base_next.to(acc_dt)
-    else:
-        r = 0.5 * ctrl[:, n_theta + 2 * S : n_theta + 3 * S]
-        u_out = base_next.to(acc_dt) + (r.unsqueeze(-1) * M_out).sum(dim=1)
+    r = 0.5 * ctrl[:, 12:16]
+    u_out = base_next.to(acc_dt) + (r.unsqueeze(-1) * M_out).sum(dim=1)
     return M_out.to(dt), u_out.to(dt)
 
 
@@ -305,57 +295,59 @@ def clean_butterfly_cavity_step_prefolded(
     folded_ctrl: Tuple[torch.Tensor, ...],
     unified_read: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Inference-only zero-trig static cavity update using pre-folded (cos_t, sin_t, g, half_w[, half_r])."""
+    """Inference-only zero-trig static SO(4) cavity update using pre-folded (cos_t, sin_t, g, half_w, half_r)."""
+    if unified_read:
+        raise ValueError("clean_butterfly_unified_read=True is no longer supported")
+    if M.shape[1] != 4:
+        raise ValueError(f"clean_butterfly_slots must be 4, got {M.shape[1]}")
     dt = y.dtype
     acc_dt = torch.float64 if (dt == torch.float64 or M.dtype == torch.float64) else torch.float32
-    S = M.shape[1]
     mf = M.to(acc_dt)
-    cos_t, sin_t, g, half_w = folded_ctrl[0].to(acc_dt), folded_ctrl[1].to(acc_dt), folded_ctrl[2].to(acc_dt), folded_ctrl[3].to(acc_dt)
-    if S == 4:
-        m0, m1, m2, m3 = mf.unbind(dim=1)
-        a0, a1 = cos_t[0] * m0 - sin_t[0] * m1, sin_t[0] * m0 + cos_t[0] * m1
-        a2, a3 = cos_t[1] * m2 - sin_t[1] * m3, sin_t[1] * m2 + cos_t[1] * m3
-        rot = torch.stack(
-            (cos_t[2] * a0 - sin_t[2] * a2, cos_t[3] * a1 - sin_t[3] * a3,
-             sin_t[2] * a0 + cos_t[2] * a2, sin_t[3] * a1 + cos_t[3] * a3),
-            dim=1,
-        )
-    else:
-        m0, m1 = mf.unbind(dim=1)
-        rot = torch.stack((cos_t[0] * m0 - sin_t[0] * m1, sin_t[0] * m0 + cos_t[0] * m1), dim=1)
+    cos_t, sin_t, g, half_w, half_r = (
+        folded_ctrl[0].to(acc_dt),
+        folded_ctrl[1].to(acc_dt),
+        folded_ctrl[2].to(acc_dt),
+        folded_ctrl[3].to(acc_dt),
+        folded_ctrl[4].to(acc_dt),
+    )
+    m0, m1, m2, m3 = mf.unbind(dim=1)
+    a0, a1 = cos_t[0] * m0 - sin_t[0] * m1, sin_t[0] * m0 + cos_t[0] * m1
+    a2, a3 = cos_t[1] * m2 - sin_t[1] * m3, sin_t[1] * m2 + cos_t[1] * m3
+    rot = torch.stack(
+        (cos_t[2] * a0 - sin_t[2] * a2, cos_t[3] * a1 - sin_t[3] * a3,
+         sin_t[2] * a0 + cos_t[2] * a2, sin_t[3] * a1 + cos_t[3] * a3),
+        dim=1,
+    )
     delta = y.to(acc_dt) - u_in.to(acc_dt)
     delta_eff = delta * (delta.square().mean(dim=-1, keepdim=True) + 1e-5).pow(-0.25)
-    M_out = g.view(1, S, 1) * rot + half_w.view(1, S, 1) * delta_eff.unsqueeze(1)
-    if unified_read:
-        u_out = base_next.to(acc_dt)
-    else:
-        half_r = folded_ctrl[4].to(acc_dt)
-        u_out = base_next.to(acc_dt) + (half_r.view(1, S, 1) * M_out).sum(dim=1)
+    M_out = g.view(1, 4, 1) * rot + half_w.view(1, 4, 1) * delta_eff.unsqueeze(1)
+    u_out = base_next.to(acc_dt) + (half_r.view(1, 4, 1) * M_out).sum(dim=1)
     return M_out.to(dt), u_out.to(dt)
 
 
 def fold_static_cavity_ctrl(
     c_f32: torch.Tensor,
-    slots: int,
-    unified_read: bool,
+    slots: int = 4,
+    unified_read: bool = False,
     theta_scale: float = 1.0,
     init_theta: float = 0.0,
 ) -> Tuple[torch.Tensor, ...]:
-    """Pre-fold a static FP32 controller vector c(k, s) into (cos_t, sin_t, sigmoid(a), 0.5*w[, 0.5*r])."""
-    n_theta = 4 if slots == 4 else 1
-    theta = c_f32[:n_theta]
+    """Pre-fold a static FP32 SO(4) controller vector c(k, s) into (cos_t, sin_t, sigmoid(a), 0.5*w, 0.5*r)."""
+    if int(slots) != 4:
+        raise ValueError(f"clean_butterfly_slots must be 4, got {slots}")
+    if bool(unified_read):
+        raise ValueError("clean_butterfly_unified_read=True is no longer supported")
+    theta = c_f32[:4]
     if theta_scale != 1.0:
         theta = float(init_theta) + float(theta_scale) * (theta - float(init_theta))
-    g = torch.sigmoid(c_f32[n_theta : n_theta + slots])
-    half_w = 0.5 * c_f32[n_theta + slots : n_theta + 2 * slots]
-    if unified_read:
-        return (torch.cos(theta).contiguous(), torch.sin(theta).contiguous(), g.contiguous(), half_w.contiguous())
-    half_r = 0.5 * c_f32[n_theta + 2 * slots : n_theta + 3 * slots]
+    g = torch.sigmoid(c_f32[4:8])
+    half_w = 0.5 * c_f32[8:12]
+    half_r = 0.5 * c_f32[12:16]
     return (torch.cos(theta).contiguous(), torch.sin(theta).contiguous(), g.contiguous(), half_w.contiguous(), half_r.contiguous())
 
 
 class CleanButterflyRes(nn.Module):
-    """Self-contained BC-10 Orthogonal Butterfly Cavity + Coda/Wrap Read Controller (zero buffers)."""
+    """Self-contained BC-10 Orthogonal SO(4) Butterfly Cavity + Coda Read Controller (zero buffers)."""
 
     def __init__(
         self,
@@ -374,21 +366,23 @@ class CleanButterflyRes(nn.Module):
         coda_bh_init: float = -1.0,
     ) -> None:
         super().__init__()
-        if slots not in (2, 4):
-            raise ValueError(f"clean_butterfly_slots must be 2 or 4, got {slots}")
+        if int(slots) != 4:
+            raise ValueError(f"clean_butterfly_slots must be 4, got {slots}")
+        if bool(unified_read):
+            raise ValueError("clean_butterfly_unified_read=True is no longer supported")
         self.hidden_size = int(hidden_size)
         self.n_blocks = int(n_blocks)
-        self.slots = int(slots)
-        self.n_theta = 4 if self.slots == 4 else 1
-        self.unified_read = bool(unified_read)
+        self.slots = 4
+        self.n_theta = 4
+        self.unified_read = False
         self.dynamic_y = bool(dynamic_y)
         self.geo_gate = bool(geo_gate)
         self.shared_bank_gate = bool(shared_bank_gate)
         if self.shared_bank_gate and not self.dynamic_y:
             raise ValueError("clean_butterfly_shared_bank_gate=True requires clean_butterfly_dynamic_y=True")
         self.theta_scale = float(theta_scale)
-        self.ctrl_dim = self.n_theta + (2 if self.unified_read else 3) * self.slots
-        self.read_dim = self.slots + 3
+        self.ctrl_dim = 16
+        self.read_dim = 7
         self.init_theta = float(init_theta)
         self.init_gamma = float(init_gamma)
         self.init_read = float(init_read)
@@ -399,8 +393,6 @@ class CleanButterflyRes(nn.Module):
         self.b_blk = nn.Parameter(torch.zeros(self.n_blocks, self.ctrl_dim))
         self.b_step = nn.Parameter(torch.zeros(2, self.ctrl_dim))
         self.p_coda = nn.Parameter(torch.zeros(self.read_dim))
-        if self.unified_read:
-            self.p_wrap = nn.Parameter(torch.zeros(2, self.read_dim))
         if self.dynamic_y:
             self.W_y = nn.Parameter(torch.zeros(self.hidden_size, self.ctrl_dim))
         if self.geo_gate:
@@ -412,20 +404,14 @@ class CleanButterflyRes(nn.Module):
     @torch.no_grad()
     def reset_parameters(self) -> None:
         self.b_base.zero_()
-        self.b_base[: self.n_theta] = self.init_theta
-        self.b_base[self.n_theta : self.n_theta + self.slots] = math.log(
-            self.init_gamma / (1.0 - self.init_gamma)
-        )
-        self.b_base[self.n_theta + self.slots : self.n_theta + 2 * self.slots] = 1.0
-        if not self.unified_read:
-            self.b_base[self.n_theta + 2 * self.slots : self.n_theta + 3 * self.slots] = self.init_read
+        self.b_base[:4] = self.init_theta
+        self.b_base[4:8] = math.log(self.init_gamma / (1.0 - self.init_gamma))
+        self.b_base[8:12] = 1.0
+        self.b_base[12:16] = self.init_read
         self.b_blk.zero_()
         self.b_step.zero_()
         self.p_coda.zero_()
         self.p_coda[0] = self.coda_bh_init
-        if self.unified_read:
-            self.p_wrap.zero_()
-            self.p_wrap[0, 0] = self.bh_init
         if self.dynamic_y:
             self.W_y.zero_()
         if self.geo_gate:
@@ -441,9 +427,6 @@ class CleanButterflyRes(nn.Module):
             + psi1 * self.b_step[0].to(acc_dt)
             + psi2 * self.b_step[1].to(acc_dt)
         )
-
-    def eval_wrap_p(self, psi1: float, acc_dt: torch.dtype) -> torch.Tensor:
-        return self.p_wrap[0].to(acc_dt) + psi1 * self.p_wrap[1].to(acc_dt)
 
     def forward(
         self,
@@ -461,7 +444,6 @@ class CleanButterflyRes(nn.Module):
         c_static = self.eval_c_static(blk_i, psi1, psi2, acc_dt)
         return clean_butterfly_cavity_step(
             M, y, u_in, base_next, c_static,
-            unified_read=self.unified_read,
             W_y=self.W_y if self.dynamic_y else None,
             wy_grad_scale=wy_grad_scale,
             W_geo=self.W_geo if self.geo_gate else None,

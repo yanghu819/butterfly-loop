@@ -23,8 +23,6 @@ class BatchSamplingArgs:
     penalties: torch.Tensor | None = None
     # Under a request's seed: each row's Philox seed and offset.
     rng: dict = field(default_factory=dict)
-    # Exact top-K logp return for Score Centering RLVR (0 = disabled).
-    return_topk_logp: int = 0
 
 
 def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -89,7 +87,6 @@ class Sampler:
             offsets = [RANDOMS_PER_TOKEN * (r.device_len - r.prompt_len) for r in batch.reqs]
             args.rng = {"seed": make_device_tensor(seeds, torch.int64, self.device)}
             args.rng["offset"] = make_device_tensor(offsets, torch.int64, self.device)
-        args.return_topk_logp = max((int(p.return_topk_logp) for p in params), default=0)
         return args
 
     def _prepare(self, params: List[SamplingParams]) -> BatchSamplingArgs:
@@ -110,27 +107,13 @@ class Sampler:
 
     @nvtx_annotate("Sampler")
     def sample(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
-        tokens, _, _, _ = self.sample_with_logp(logits, args)
+        logits_f = logits.float()
+        if args.penalties is not None:
+            logits_f = logits_f - args.penalties[:, None] * self.generated[args.rows]
+        if args.temperatures is None:  # greedy sampling
+            tokens = torch.argmax(logits_f, dim=-1)
+        else:
+            tokens = sample_impl(logits_f, args.temperatures, args.top_k, args.top_p, args.rng)
+        if args.rows is not None:
+            self.generated[args.rows, tokens.to(torch.int64)] = True
         return tokens
-
-    @nvtx_annotate("Sampler")
-    def sample_with_logp(
-        self, logits: torch.Tensor, args: BatchSamplingArgs
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        with torch.cuda.nvtx.range("Sampler"):
-            logits_f = logits.float()
-            if args.penalties is not None:
-                logits_f = logits_f - args.penalties[:, None] * self.generated[args.rows]
-            if args.temperatures is None:  # greedy sampling
-                tokens = torch.argmax(logits_f, dim=-1)
-            else:
-                tokens = sample_impl(logits_f, args.temperatures, args.top_k, args.top_p, args.rng)
-            if args.rows is not None:
-                self.generated[args.rows, tokens.to(torch.int64)] = True
-            if args.return_topk_logp > 0:
-                scaled = logits_f if args.temperatures is None else (logits_f / args.temperatures[:, None])
-                log_probs = torch.nn.functional.log_softmax(scaled, dim=-1)
-                topk_logp, topk_ids = torch.topk(log_probs, k=args.return_topk_logp, dim=-1)
-                sampled_logp = log_probs.gather(-1, tokens[:, None].long()).squeeze(-1)
-                return tokens, sampled_logp, topk_ids.to(torch.int32), topk_logp
-            return tokens, None, None, None

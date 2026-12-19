@@ -1,64 +1,62 @@
 # minisgl
 
 [mini-sglang](https://github.com/sgl-project/mini-sglang) (commit `9a91cfa`)
-serving loopres checkpoints: paged KV cache, continuous batching, overlap
-scheduling and CUDA graphs, on one GPU offline or behind an OpenAI-compatible
-server. MIT licensed ([LICENSE](LICENSE)).
+serving LoopRes and ButterflyRes checkpoints: paged KV cache, continuous
+batching, overlap scheduling and CUDA graphs, on one GPU offline (`minisgl.llm.LLM`)
+or behind an OpenAI-compatible HTTP server. MIT licensed ([LICENSE](LICENSE)).
 
-Against mini-sglang:
+Against upstream mini-sglang:
 
-- `models/loop/` serves LoopRes checkpoints, whose config.json carries
-  `LoopResConfig`'s loop keys: `loopres.py` runs
-  `loopres.model.LoopResForCausalLM`'s forward, `common.py` holds what it
-  builds on, the AttnRes mixture's Triton kernel included.
-  Each (layer, step) pass writes its own KV-cache layer; a read's static-key
-  logits fold into the mixture's biases once the weights load. SFT baseline
-  checkpoints are stock Qwen3 and take the stock path.
-- `SamplingParams.presence_penalty`, taken off the logit of every token a
+- `models/loop/` serves Official LoopRes (`attn_res`), ButterflyRes (`BC-8.2` /
+  `BC-9.0`), and `CleanButterflyRes` (`BC-10`), under both `per_step` KV and
+  Self-Live `share_last` (`1x` constant KV cache), with zero-shot elastic loop
+  depth via `LOOPRES_ACTIVE_STEPS`. Static keys and controller biases fold once
+  in `after_load()`. Stock Qwen3 checkpoints take the stock path.
+- `SamplingParams.presence_penalty`, subtracted from the logit of every token a
   request has generated (`engine/sample.py`).
-- Top-k sampling keeps each row's top k, then its head within top-p, in torch
-  and draws among them with flashinfer's `sampling_from_probs`: flashinfer's
-  top-k sampling kernels can spin forever on some distributions.
-- A request stops at any of Qwen3's stop tokens, and, when the server runs
-  with `--repeat-check`, once `scheduler/repeat.py` finds its reply ends in a
-  repeat.
-- Admission reserves a decaying share of each request's remaining output, as
-  SGLang's `new_token_ratio` does; when the next decode steps would not fit,
-  the requests with the most output left go back to the queue.
-- `LLM.score` returns every prompt position's logits.
-- No prefix cache unless `--cache-type radix`: upstream's radix cache frees a
-  request's prompt pages that an identical prompt prefilled alongside it
-  cached first, while the request still reads them.
-- Serving is one GPU per server; upstream's tensor parallelism is removed.
+- Top-k sampling keeps each row's top k, then its head within top-p, in PyTorch
+  and draws among them with FlashInfer's `sampling_from_probs` (avoiding
+  FlashInfer top-k kernel hangs on degenerate distributions).
+- Requests stop at any Qwen3 stop token (`eos_token_id`, `<|im_end|>`,
+  `<|endoftext|>`), and optionally on detected suffix loops (`--repeat-check`).
+- Admission reserves a decaying share of each request's remaining output
+  (`new_token_ratio`); when KV headroom runs low, requests with the most output
+  remaining are preempted and requeued.
+- `LLM.score` returns every prompt position's prefill logits in float32.
+- Both `--cache-type naive` (default) and `--cache-type radix` are supported
+  (concurrent duplicate-prompt radix page-table remapping is fixed in
+  `scheduler/cache.py`).
+- Serving is one GPU per engine process (multi-GPU evaluation uses data-parallel
+  workers in `scripts/eval_official_minisgl.py`).
 
 ## Environment
 
-The repository's one environment (`pip install -e .` at the root) covers
-minisgl; its packages are part of `pyproject.toml`'s dependencies. Native
-kernels compile on first use with `nvcc`.
+Install the repository dependencies from `requirements.txt` at the repository
+root (`pip install -r requirements.txt`). Native C++20/CUDA kernels in
+`minisgl/kernel/` compile on first use with `nvcc`.
 
-## Use
+## Usage
 
-`scripts.serve` serves a checkpoint on a set of GPUs for `scripts.eval
---servers` (the repository's README gives both). The parity check, one GPU
-per step:
+HF vs. Mini-SGLang numerical & CUDA-graph parity check:
 
 ```bash
-# from the repository root; PYTHONPATH reaches minisgl/, which pip does not install
-PYTHONPATH=. python tests/gpu/test_minisgl_parity.py reference --checkpoint outputs/<run_name>/checkpoint-<step> --output <reference.pt>
-PYTHONPATH=. python tests/gpu/test_minisgl_parity.py compare --model outputs/<run_name>/checkpoint-<step> --reference <reference.pt>
+python -m scripts.eval_official_minisgl parity_hf --checkpoint <CKPT_DIR> --ref-pt /tmp/parity_ref.pt
+python -m scripts.eval_official_minisgl parity_minisgl --checkpoint <CKPT_DIR> --ref-pt /tmp/parity_ref.pt --out-json /tmp/parity_out.json
 ```
+
+Offline Python generation:
 
 ```python
 from minisgl.core import SamplingParams
 from minisgl.llm import LLM
 
-llm = LLM("outputs/<run_name>/checkpoint-<step>")
-llm.generate(prompt_ids, SamplingParams(temperature=0.6, top_p=0.95, top_k=20, max_tokens=16384))
+llm = LLM("<CKPT_DIR>")
+outputs = llm.generate(prompt_ids, SamplingParams(temperature=0.6, top_p=0.95, top_k=20, max_tokens=32768))
+llm.shutdown()
 ```
 
-`python -m minisgl --model-path <checkpoint> --port 30080 --sampling '{"temperature": 0.6, "max_tokens": 32768}'`
-serves `/generate_ids`, token ids in and the generated token ids out, sampling
-as `--sampling` says where a request leaves a field out, beside `/v1/models`,
-`/v1/chat/completions` and `/v1/completions`. A server also takes the next
-port, for its engine's rendezvous.
+OpenAI-compatible HTTP server:
+
+```bash
+python -m minisgl --model-path <CKPT_DIR> --port 30080 --sampling '{"temperature": 0.6, "max_tokens": 32768}'
+```

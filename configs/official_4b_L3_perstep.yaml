@@ -30,5 +30,5 @@ training:
   lr_scheduler_kwargs:
     min_lr_rate: 0.1
   gradient_checkpointing: true
-  save_steps: 2000
+  save_steps: 1000
   skip_optimizer_save: false

@@ -8,9 +8,9 @@ training steps of the `epochs` order. The loss is the cross-entropy of the model
 by the labelled tokens of the whole step's batch, across every rank. A checkpoint is written every `save_steps` and at
 the end, as a transformers checkpoint in bfloat16 with the base model's tokenizer; the run config is copied to the
 output directory as `config.yaml`.
-A checkpoint also holds the sharded model and optimizer state, each rank's RNG state and `trainer.json`, written
-last; `--resume` continues from the output directory's latest complete checkpoint at the next training step of
-the same precomputed data order, on the same ranks and batch.
+When `skip_optimizer_save` is false, a checkpoint also holds the sharded model and optimizer state, each rank's RNG
+state (including elastic depth RNG) and `trainer.json`, written last; `--resume` continues from the output directory's
+latest complete resumable checkpoint at the next training step of the same precomputed data order.
 Under `torchrun` the model trains under FSDP2 in ZeRO-2 mode: parameters, gradients and optimizer state sharded
 across the ranks; a decoder layer is gathered from its first forward to its backward, and again in backward
 before each loop step's checkpoint recompute.
@@ -79,20 +79,41 @@ def checkpoint_step(directory: Path) -> int:
     return int(directory.name.removeprefix("checkpoint-"))
 
 
-def save_state(directory: Path, train_model: TrainModel, optimizer, trainer: dict, rank: int, distributed: bool) -> None:
+def save_state(
+    directory: Path,
+    train_model: TrainModel,
+    optimizer,
+    trainer: dict,
+    rank: int,
+    distributed: bool,
+    elastic_rng: random.Random | None = None,
+) -> None:
     """Sharded model and optimizer state and this rank's RNG state into `directory`, which rank 0 has made; rank 0
     writes `trainer.json` once every rank's state is in."""
     model_state, optimizer_state = get_state_dict(train_model, optimizer)
     dcp.save({"model": model_state, "optimizer": optimizer_state}, checkpoint_id=directory / "state")
-    rng = {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state()}
-    torch.save(rng | {"cuda": torch.cuda.get_rng_state()}, directory / "state" / f"rng-{rank}.pt")
+    rng = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state(),
+    }
+    if elastic_rng is not None:
+        rng["elastic"] = elastic_rng.getstate()
+    torch.save(rng, directory / "state" / f"rng-{rank}.pt")
     if distributed:
         dist.barrier()
     if rank == 0:
         (directory / "trainer.json").write_text(json.dumps(trainer, indent=2))
 
 
-def load_state(directory: Path, train_model: TrainModel, optimizer, rank: int) -> dict:
+def load_state(
+    directory: Path,
+    train_model: TrainModel,
+    optimizer,
+    rank: int,
+    elastic_rng: random.Random | None = None,
+) -> dict:
     """The model, optimizer and RNG state `save_state` wrote, and its `trainer.json`."""
     model_state, optimizer_state = get_state_dict(train_model, optimizer)
     state = {"model": model_state, "optimizer": optimizer_state}
@@ -103,6 +124,8 @@ def load_state(directory: Path, train_model: TrainModel, optimizer, rank: int) -
     np.random.set_state(rng["numpy"])
     torch.set_rng_state(rng["torch"])
     torch.cuda.set_rng_state(rng["cuda"])
+    if elastic_rng is not None and "elastic" in rng:
+        elastic_rng.setstate(rng["elastic"])
     return json.loads((directory / "trainer.json").read_text())
 
 
@@ -112,7 +135,7 @@ def _bc10_param_kind(name: str) -> str:
         return "wy"
     if name.endswith((".bc10_cavity.b_base", ".bc10_cavity.b_blk", ".bc10_cavity.b_step", ".bc10_cavity.W_geo", ".bc10_cavity.A_slot")):
         return "cavity"
-    if name.endswith((".bc10_cavity.p_coda", ".bc10_cavity.p_wrap", ".bc10_attn_p", ".bc10_mlp_p")):
+    if name.endswith((".bc10_cavity.p_coda", ".bc10_attn_p", ".bc10_mlp_p")):
         return "read"
     return "backbone"
 
@@ -121,17 +144,16 @@ def parameter_groups(
     train_model: TrainModel,
     weight_decay: float,
     base_lr: float = 0.0,
-    bc4_lr_mult: float = 1.0,
     clean_butterfly_cavity_lr: float = 0.0,
     clean_butterfly_read_lr: float = 0.0,
 ) -> list[dict]:
-    """Matrices carry weight decay; vectors, norms, BC-5/7/8/9 biases, and BC-10 routing params none.
+    """Matrices carry weight decay; vectors, norms, BC-8/9 cavity/biases, and BC-10 routing params none.
 
     For BC-10 (`clean_butterfly_cavity_lr > 0` or `clean_butterfly_read_lr > 0`):
       - Backbone matrices:  lr = base_lr, wd = weight_decay
       - Backbone 1D + W_y:  lr = base_lr, wd = 0.0
-      - cavity_scalars:     lr = clean_butterfly_cavity_lr (4.0e-4), wd = 0.0
-      - read_logits:        lr = clean_butterfly_read_lr   (4.0e-3), wd = 0.0
+      - cavity_scalars:     lr = clean_butterfly_cavity_lr, wd = 0.0
+      - read_logits:        lr = clean_butterfly_read_lr,   wd = 0.0
     """
     named = [(n, p) for n, p in train_model.named_parameters() if p.requires_grad]
     if clean_butterfly_cavity_lr > 0.0 or clean_butterfly_read_lr > 0.0:
@@ -155,28 +177,13 @@ def parameter_groups(
         if read_l:
             groups.append({"params": read_l, "weight_decay": 0.0, "lr": float(clean_butterfly_read_lr)})
         return groups
-    is_bc8_nodecay = lambda n: any(k in n for k in ("bc80_cavity", "bc8_b_layer", "bc8_g_layer", "bc9_"))
-    if bc4_lr_mult == 1.0:
-        decay = [p for n, p in named if p.ndim >= 2 and not n.endswith(".b_ctrl") and not is_bc8_nodecay(n)]
-        nodecay = [p for n, p in named if p.ndim < 2 or n.endswith(".b_ctrl") or is_bc8_nodecay(n)]
-        return [
-            {"params": decay, "weight_decay": weight_decay},
-            {"params": nodecay, "weight_decay": 0.0},
-        ]
-    is_bc = lambda n: any(k in n for k in ("bc50_blocks", "bc70_pure_blocks", "bc7_", "bc80_cavity", "bc8_", "bc9_"))
-    b_dec = [p for n, p in named if not is_bc(n) and p.ndim >= 2]
-    b_nod = [p for n, p in named if not is_bc(n) and p.ndim < 2]
-    c_dec = [p for n, p in named if is_bc(n) and p.ndim >= 2 and not n.endswith(".b_ctrl") and not is_bc8_nodecay(n)]
-    c_nod = [p for n, p in named if is_bc(n) and (p.ndim < 2 or n.endswith(".b_ctrl") or is_bc8_nodecay(n))]
-    groups = [
-        {"params": b_dec, "weight_decay": weight_decay, "lr": base_lr},
-        {"params": b_nod, "weight_decay": 0.0, "lr": base_lr},
+    is_bc8_nodecay = lambda n: any(k in n for k in ("bc80_cavity", "bc8_b_layer", "bc9_"))
+    decay = [p for n, p in named if p.ndim >= 2 and not is_bc8_nodecay(n)]
+    nodecay = [p for n, p in named if p.ndim < 2 or is_bc8_nodecay(n)]
+    return [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": nodecay, "weight_decay": 0.0},
     ]
-    if c_dec:
-        groups.append({"params": c_dec, "weight_decay": weight_decay, "lr": base_lr * bc4_lr_mult})
-    if c_nod:
-        groups.append({"params": c_nod, "weight_decay": 0.0, "lr": base_lr * bc4_lr_mult})
-    return groups
 
 
 def main() -> None:
@@ -187,7 +194,16 @@ def main() -> None:
     parser.add_argument("--elastic-weights", type=str, default="", help="comma-separated sampling weights, e.g. 0.15,0.25,0.30,0.30")
     args = parser.parse_args()
     config = yaml.safe_load(args.config.read_text())
+    model_cfg = config["model"]
     training = config["training"]
+    if "base" in model_cfg and "name" not in model_cfg:
+        model_cfg["name"] = model_cfg.pop("base")
+    if "output" in training and "output_dir" not in training:
+        training["output_dir"] = training.pop("output")
+    for _sec, _keys in (("model", ("name", "base")), ("data", ("train",)), ("training", ("output_dir", "output"))):
+        for _k in _keys:
+            if isinstance(config.get(_sec, {}).get(_k), str):
+                config[_sec][_k] = os.path.expandvars(os.path.expanduser(config[_sec][_k]))
 
     # -----------------------------------------------------------------------
     # 1. Set up: the process group under torchrun, the seed and the output directory.
@@ -207,22 +223,13 @@ def main() -> None:
     # 2. Build the model, wrap it with its loss, and shard it across the ranks when distributed.
     # -----------------------------------------------------------------------
     model = build(config["model"], torch.float32).cuda()
-    if hasattr(model.model, "bc50_blocks"):
-        for _bi, _blk in enumerate(model.model.bc50_blocks):
-            # Only initialize from scratch if bc50_blocks were missing from base checkpoint!
-            if _blk.b_ctrl[:, 8:12].abs().max().item() < 0.5 and _blk.W_ctrl.abs().max().item() == 0.0:
-                _blk.reset_parameters()
-    if hasattr(model.model, "bc70_pure_blocks"):
-        for _bi, _blk in enumerate(model.model.bc70_pure_blocks):
-            if _blk.b_ctrl[:, 8:12].abs().max().item() < 0.5 and _blk.W_ctrl.abs().max().item() == 0.0:
-                _blk.reset_parameters()
     if hasattr(model.model, "bc10_cavity"):
         _cav = model.model.bc10_cavity
-        _nt, _ns = _cav.n_theta, _cav.slots
+        _nt, _ns = getattr(_cav, "n_theta", 4), getattr(_cav, "slots", 4)
         assert torch.isfinite(_cav.b_base).all() and torch.isfinite(_cav.p_coda).all(), "BC-10 cavity non-finite!"
-        if _cav.geo_gate:
+        if getattr(_cav, "geo_gate", False):
             assert torch.isfinite(_cav.W_geo).all(), "BC-10 cavity W_geo non-finite!"
-        if _cav.shared_bank_gate:
+        if getattr(_cav, "shared_bank_gate", False):
             assert torch.isfinite(_cav.A_slot).all(), "BC-10 cavity A_slot non-finite!"
         if _cav.b_base[_nt + _ns : _nt + 2 * _ns].abs().max().item() < 0.5 and _cav.b_blk.abs().max().item() == 0.0:
             _cav.reset_parameters()
@@ -235,11 +242,6 @@ def main() -> None:
         assert torch.isfinite(_ks).all(), "BC-8.0 bc8_k_slots has non-finite entries!"
         _gram = (_ks @ _ks.t()) / float(_ks.shape[-1])
         assert (_gram - torch.eye(_ks.shape[0], device=_ks.device)).abs().max().item() < 1e-2, "BC-8.0 bc8_k_slots not orthonormal!"
-    if hasattr(model.model, "bc7_k_slots"):
-        _ks = model.model.bc7_k_slots.float()
-        assert torch.isfinite(_ks).all(), "BC-7.0 bc7_k_slots has non-finite entries!"
-        _gram = (_ks @ _ks.t()) / float(_ks.shape[-1])
-        assert (_gram - torch.eye(6, device=_ks.device)).abs().max().item() < 1e-2, "BC-7.0 bc7_k_slots not orthonormal!"
 
     gc_mode = training["gradient_checkpointing"]
     if gc_mode:
@@ -276,7 +278,7 @@ def main() -> None:
     ][: training.get("max_steps")]
     total = len(schedule)
     stop_at = min(int(training.get("stop_at_step") or total), total)
-    # What must match for a resumed run to read the same micro-batches in the same order.
+    # What must match for a resumed run to read the same micro-batches in the same order (mount-path agnostic).
     alignment = {
         "world": world,
         "per_device_train_batch_size": batch_size,
@@ -284,7 +286,6 @@ def main() -> None:
         "sample_length": sample_length,
         "seed": training["seed"],
         "epochs": training["epochs"],
-        "train": config["data"]["train"],
         "documents": len(train_dataset),
     }
     if "max_steps" in training:
@@ -309,7 +310,6 @@ def main() -> None:
             train_model,
             training["weight_decay"],
             training["learning_rate"],
-            float(training.get("bc4_lr_mult", 1.0)),
             clean_butterfly_cavity_lr=bc10_cavity_lr,
             clean_butterfly_read_lr=bc10_read_lr,
         ),
@@ -324,34 +324,7 @@ def main() -> None:
         scheduler_specific_kwargs=training.get("lr_scheduler_kwargs", {}),
     )
 
-    # -----------------------------------------------------------------------
-    # 5. --resume: reload the newest complete checkpoint and check it matches this run's data layout.
-    # -----------------------------------------------------------------------
-    step, run_id = 0, None
-    if args.resume:
-        latest = max((path.parent for path in output.glob("checkpoint-*/trainer.json")), key=checkpoint_step)
-        latest_step = checkpoint_step(latest)
-        # A checkpoint past the latest complete one was cut short; training would reach its directory again.
-        later = sorted(str(path) for path in output.glob("checkpoint-*") if checkpoint_step(path) > latest_step)
-        if later:
-            raise FileExistsError(f"incomplete checkpoints after {latest}: {later}")
-        trainer = load_state(latest, train_model, optimizer, rank)
-        if trainer["alignment"] != alignment:
-            raise ValueError(f"{latest} was trained as {trainer['alignment']}, not {alignment}")
-        scheduler.load_state_dict(trainer["scheduler"])
-        step, run_id = trainer["step"], trainer["wandb"]
-
-    # -----------------------------------------------------------------------
-    # 6. Weights & Biases logging, resuming the checkpoint's run when continuing.
-    # -----------------------------------------------------------------------
-    run = None
-    if rank == 0 and training["report_to"] == "wandb":
-        import wandb
-
-        project, name = os.environ.get("WANDB_PROJECT", "LoopRes"), training["run_name"]
-        run = wandb.init(project=project, name=name, config=config, id=run_id, resume="must" if run_id else None)
-
-    # Optional Lockstep Elastic Depth Sampling (broadcast from rank 0 per micro-step)
+    # Optional Lockstep Elastic Depth Sampling (initialized before --resume so RNG state restores cleanly)
     elastic_depths = (
         [int(x) for x in args.elastic_depths.split(",") if x.strip()]
         if args.elastic_depths.strip()
@@ -371,6 +344,44 @@ def main() -> None:
         if rank == 0:
             print(f"[ELASTIC] lockstep depths={elastic_depths} weights={[round(w, 4) for w in elastic_weights]}", flush=True)
     elastic_rng = random.Random(int(training["seed"]) + 9973)
+
+    # -----------------------------------------------------------------------
+    # 5. --resume: reload the newest resumable checkpoint and check it matches this run's data layout.
+    # -----------------------------------------------------------------------
+    step, run_id = 0, None
+    if args.resume:
+        resumable = []
+        for tj in output.glob("checkpoint-*/trainer.json"):
+            ckpt = tj.parent
+            meta = json.loads(tj.read_text())
+            if meta.get("has_optimizer_state") is not False and (ckpt / "state").is_dir():
+                resumable.append(ckpt)
+        if not resumable:
+            raise FileNotFoundError(
+                f"No resumable checkpoint with optimizer state (`state/` and `has_optimizer_state != false`) in {output}"
+            )
+        latest = max(resumable, key=checkpoint_step)
+        latest_step = checkpoint_step(latest)
+        # Any checkpoint directory past the latest resumable one would collide when training reaches that step.
+        later = sorted(str(path) for path in output.glob("checkpoint-*") if checkpoint_step(path) > latest_step)
+        if later:
+            raise FileExistsError(f"checkpoints after latest resumable {latest}: {later}")
+        trainer = load_state(latest, train_model, optimizer, rank, elastic_rng=elastic_rng)
+        saved_alignment = {k: v for k, v in trainer["alignment"].items() if k != "train"}
+        if saved_alignment != alignment:
+            raise ValueError(f"{latest} was trained as {saved_alignment}, not {alignment}")
+        scheduler.load_state_dict(trainer["scheduler"])
+        step, run_id = trainer["step"], trainer["wandb"]
+
+    # -----------------------------------------------------------------------
+    # 6. Weights & Biases logging, resuming the checkpoint's run when continuing.
+    # -----------------------------------------------------------------------
+    run = None
+    if rank == 0 and training["report_to"] == "wandb":
+        import wandb
+
+        project, name = os.environ.get("WANDB_PROJECT", "LoopRes"), training["run_name"]
+        run = wandb.init(project=project, name=name, config=config, id=run_id, resume="must" if run_id else None)
 
     if rank == 0:
         print(
@@ -465,7 +476,7 @@ def main() -> None:
                     _g = _p.grad.to_local() if isinstance(_p.grad, DTensor) else _p.grad
                     if _g.numel() > 0:
                         _g.div_(_t_core)
-                elif any(k in _pname for k in ("bc9_attn_step", "bc9_mlp_step", "bc9_q_step", "bc9_kv_step")):
+                elif any(k in _pname for k in ("bc9_attn_step", "bc9_mlp_step")):
                     # Per-layer sublayer step-phase bias called _eff_steps times
                     _g = _p.grad.to_local() if isinstance(_p.grad, DTensor) else _p.grad
                     if _g.numel() > 0:
@@ -502,18 +513,13 @@ def main() -> None:
         # -----------------------------------------------------------------------
         if distributed:
             dist.all_reduce(sums)
-        metrics = {"train/ce": (sums[0] / sums[1]).item()}
-        metrics["train/lr"] = scheduler.get_last_lr()[0]
-        metrics["train/grad_norm"] = grad_norm.item()
-        metrics["train/epoch"] = epoch
-        metrics["train/step_seconds"] = time.perf_counter() - started
-        bc4_tel = getattr(model.model, "_last_bc4_telemetry", None)
-        if bc4_tel is not None:
-            metrics["train/bc50_pre_rms"], metrics["train/bc50_m_rms"], metrics["train/bc50_u_coda_rms"], metrics["train/bc50_u_wrap_rms"] = bc4_tel
-        bc7_tel = getattr(model.model, "_last_bc7_telemetry", None)
-        if bc7_tel:
-            for _tk, _tv in bc7_tel.items():
-                metrics[f"train/{_tk}"] = _tv
+        metrics = {
+            "train/ce": (sums[0] / sums[1]).item(),
+            "train/lr": scheduler.get_last_lr()[0],
+            "train/grad_norm": grad_norm.item(),
+            "train/epoch": epoch,
+            "train/step_seconds": time.perf_counter() - started,
+        }
         bc8_tel = getattr(model.model, "_last_bc8_telemetry", None)
         if bc8_tel:
             for _tk, _tv in bc8_tel.items():
@@ -531,16 +537,22 @@ def main() -> None:
         if elastic_depths:
             model.model._active_steps = None
         if step % training["save_steps"] == 0 or step == stop_at or step == total:
-            # A float32 copy on every rank's GPU; rank 0 writes it in bfloat16 with the tokenizer.
-            state = train_model.state_dict()
+            # Offload full gathered FSDP2 state dict directly to CPU so 4B checkpoints never spike GPU HBM.
             if distributed:
-                state = get_model_state_dict(train_model, options=StateDictOptions(full_state_dict=True))
+                state = get_model_state_dict(
+                    train_model, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
+                )
+            else:
+                state = train_model.state_dict()
             options = dict(config["model"])
             base = options.pop("name")
-            options.pop("attn_implementation")
+            options.pop("attn_implementation", None)
             checkpoint = output / f"checkpoint-{step}"
             if rank == 0:
-                cpu_state = {name.removeprefix("model."): value.detach().to(device="cpu", dtype=torch.bfloat16) for name, value in state.items()}
+                cpu_state = {
+                    name.removeprefix("model."): value.detach().to(device="cpu", dtype=torch.bfloat16)
+                    for name, value in state.items()
+                }
                 copy = (
                     LoopResForCausalLM(LoopResConfig.from_pretrained(base, **options))
                     if options
@@ -554,14 +566,18 @@ def main() -> None:
                 copy.save_pretrained(checkpoint)
                 tokenizer.save_pretrained(checkpoint)
                 del copy, cpu_state
-            else:
-                copy = None
             if distributed:
                 dist.barrier()
-            trainer = {"step": step, "scheduler": scheduler.state_dict(), "alignment": alignment}
-            trainer["wandb"] = run.id if run else None
-            if not training.get("skip_optimizer_save", False):
-                save_state(checkpoint, train_model, optimizer, trainer, rank, distributed)
+            skip_opt = bool(training.get("skip_optimizer_save", False))
+            trainer = {
+                "step": step,
+                "scheduler": scheduler.state_dict(),
+                "alignment": alignment,
+                "has_optimizer_state": not skip_opt,
+                "wandb": run.id if run else None,
+            }
+            if not skip_opt:
+                save_state(checkpoint, train_model, optimizer, trainer, rank, distributed, elastic_rng=elastic_rng)
             elif rank == 0:
                 (checkpoint / "trainer.json").write_text(json.dumps(trainer, indent=2))
             del state

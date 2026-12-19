@@ -14,8 +14,7 @@ def _get_pid_suffix() -> str:
 @dataclass(frozen=True)
 class SchedulerConfig(EngineConfig):
     max_extend_tokens: int = 8192
-    # The radix cache frees a request's prompt pages that an identical prompt prefilled alongside it cached first,
-    # while the request still reads them.
+    # Default to naive KV cache for deterministic eval parity; radix prefix caching is also supported.
     cache_type: str = "naive"
     offline_mode: bool = False
     # Stop a request whose reply ends in a repeat (`scheduler/repeat.py`).

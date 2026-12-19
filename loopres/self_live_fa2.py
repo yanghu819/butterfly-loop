@@ -16,7 +16,6 @@ HAS_ATEN_FA2 = (
     hasattr(torch.ops.aten, "_flash_attention_forward")
     and hasattr(torch.ops.aten, "_flash_attention_backward")
 )
-HAS_TRAIN_FA2 = HAS_ATEN_FA2
 
 
 @dataclass
@@ -172,100 +171,6 @@ def _eager_varlen_causal_bwd_like_fa2(
     return dq.to(q.dtype)
 
 
-class _AtenVarlenFA2Fn(torch.autograd.Function):
-    """O(S) CUDA BF16/FP16 standard causal varlen FA2 via `torch.ops.aten._flash_attention_{forward,backward}`."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        cu_full: torch.Tensor,
-        max_full: int,
-        scale: float,
-    ) -> torch.Tensor:
-        q_c = q.contiguous()
-        k_c = k.contiguous()
-        v_c = v.contiguous()
-        cu_i32 = cu_full.to(torch.int32).contiguous()
-        out, lse, rng_state, unused, _ = torch.ops.aten._flash_attention_forward(
-            q_c, k_c, v_c, cu_i32, cu_i32, int(max_full), int(max_full), 0.0, True, False, scale=float(scale)
-        )
-        ctx.save_for_backward(q_c, k_c, v_c, out, lse, cu_i32, rng_state, unused)
-        ctx.max_full = int(max_full)
-        ctx.scale = float(scale)
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        q_c, k_c, v_c, out, lse, cu_i32, rng_state, unused = ctx.saved_tensors
-        dq, dk, dv = torch.ops.aten._flash_attention_backward(
-            grad_out.contiguous(),
-            q_c,
-            k_c,
-            v_c,
-            out,
-            lse,
-            cu_i32,
-            cu_i32,
-            ctx.max_full,
-            ctx.max_full,
-            0.0,
-            True,
-            rng_state,
-            unused,
-            scale=ctx.scale,
-        )
-        return dq, dk, dv, None, None, None
-
-
-def standard_varlen_fa2(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    doc_meta: PackedDocMeta,
-    scale: float | None = None,
-) -> torch.Tensor:
-    """Standard causal varlen FA2 on `[B, S, H_q, D]` / `[B, S, H_kv, D]` for `per_step`, `plain_l1`, & Stage A."""
-    bsz, seq_len, h_q, head_dim = q.shape
-    h_kv = k.shape[2]
-    if scale is None:
-        scale = head_dim ** -0.5
-
-    q_flat = q.reshape(bsz * seq_len, h_q, head_dim)
-    k_flat = k.reshape(bsz * seq_len, h_kv, head_dim)
-    v_flat = v.reshape(bsz * seq_len, h_kv, head_dim)
-
-    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
-        assert HAS_ATEN_FA2, "FATAL: Native aten._flash_attention_forward missing — refusing silent eager O(S^2) fallback!"
-        out = _AtenVarlenFA2Fn.apply(
-            q_flat, k_flat, v_flat, doc_meta.cu_full, doc_meta.max_seqlen_full, float(scale)
-        )
-        return out.reshape(bsz, seq_len, h_q, head_dim)
-
-    # Strictly CPU / FP32 / FP64 unit-test reference path
-    n_rep = h_q // h_kv
-    kf = repeat_kv_3d(k_flat, n_rep)
-    vf = repeat_kv_3d(v_flat, n_rep)
-    out = torch.empty_like(q_flat)
-    cu_cpu = doc_meta.cu_full.tolist()
-    for d_idx in range(len(cu_cpu) - 1):
-        s, e = int(cu_cpu[d_idx]), int(cu_cpu[d_idx + 1])
-        L = e - s
-        if L <= 0:
-            continue
-        qd = q_flat[s:e].transpose(0, 1).float()
-        kd = kf[s:e].transpose(0, 1).float()
-        vd = vf[s:e].transpose(0, 1).float()
-        sc = torch.matmul(qd, kd.transpose(-1, -2)) * scale
-        cm = torch.triu(torch.ones((L, L), dtype=torch.bool, device=q.device), diagonal=1)
-        sc = sc.masked_fill(cm.unsqueeze(0), float("-inf"))
-        pr = torch.softmax(sc, dim=-1)
-        out[s:e] = torch.matmul(pr, vd).transpose(0, 1).to(q.dtype)
-    return out.reshape(bsz, seq_len, h_q, head_dim)
-
-
 class SelfLiveVarlenAttnFn(torch.autograd.Function):
     """1-Pass Stop-Grad `Self-Live` (`kv_mode="share_last"`) O(S) Native Varlen FA2 + Live Self-Token Fusion."""
 
@@ -320,6 +225,9 @@ class SelfLiveVarlenAttnFn(torch.autograd.Function):
             kt_rep_f = repeat_kv_3d(kt_sub, n_rep).to(work_dt)
             vt_rep_f = repeat_kv_3d(vt_sub, n_rep).to(work_dt)
             s_self = (q_sub.to(work_dt) * kt_rep_f).sum(dim=-1) * float(scale)  # [N_q, H_q]
+            assert lse_past.shape == (h_q, q_sub.shape[0]), (
+                f"Expected lse_past shape {(h_q, q_sub.shape[0])}, got {tuple(lse_past.shape)}"
+            )
             lse_t = lse_past.transpose(0, 1).to(work_dt)                        # [N_q, H_q] (natural-log ln)
             w = torch.sigmoid(s_self - lse_t).unsqueeze(-1)                     # [N_q, H_q, 1]
             o_sub = ((1.0 - w) * o_past.to(work_dt) + w * vt_rep_f).to(orig_dt).contiguous()
@@ -338,6 +246,8 @@ class SelfLiveVarlenAttnFn(torch.autograd.Function):
         ctx.has_past = has_past
         ctx.use_fa2 = use_fa2
         ctx.orig_dt = orig_dt
+        ctx.k_dt = k_t.dtype
+        ctx.v_dt = v_t.dtype
         return o_comb
 
     @staticmethod
@@ -353,11 +263,13 @@ class SelfLiveVarlenAttnFn(torch.autograd.Function):
         head_dim = ctx.head_dim
         n_rep = h_q // h_kv
         orig_dt = ctx.orig_dt
+        k_dt = ctx.k_dt
+        v_dt = ctx.v_dt
         work_dt = torch.float64 if orig_dt == torch.float64 else torch.float32
 
         dq = torch.zeros((n_tok, h_q, head_dim), dtype=orig_dt, device=grad_out.device)
-        dk_live = torch.zeros((n_tok, h_kv, head_dim), dtype=orig_dt, device=grad_out.device)
-        dv_live = grad_out.to(work_dt).view(n_tok, h_kv, n_rep, head_dim).sum(dim=2).to(orig_dt)
+        dk_live = torch.zeros((n_tok, h_kv, head_dim), dtype=k_dt, device=grad_out.device)
+        dv_live = grad_out.to(work_dt).view(n_tok, h_kv, n_rep, head_dim).sum(dim=2).to(v_dt)
 
         if ctx.has_past:
             n_q = q_idx.shape[0]
@@ -368,13 +280,13 @@ class SelfLiveVarlenAttnFn(torch.autograd.Function):
             o_past_f = o_past.to(work_dt)
             wf = w.to(work_dt)
 
-            dv_sub = (wf * g_sub_f).view(n_q, h_kv, n_rep, head_dim).sum(dim=2).to(orig_dt)
+            dv_sub = (wf * g_sub_f).view(n_q, h_kv, n_rep, head_dim).sum(dim=2).to(v_dt)
             dv_live.index_copy_(0, q_idx, dv_sub)
 
             gs = wf * (1.0 - wf) * (g_sub_f * (vt_rep_f - o_past_f)).sum(dim=-1, keepdim=True)
             gs_scaled = gs * ctx.scale
             dq_self_f = gs_scaled * kt_rep_f
-            dk_sub = (gs_scaled * q_sub_f).view(n_q, h_kv, n_rep, head_dim).sum(dim=2).to(orig_dt)
+            dk_sub = (gs_scaled * q_sub_f).view(n_q, h_kv, n_rep, head_dim).sum(dim=2).to(k_dt)
             dk_live.index_copy_(0, q_idx, dk_sub)
 
             dO_eff = ((1.0 - wf) * g_sub_f).to(orig_dt).contiguous()
