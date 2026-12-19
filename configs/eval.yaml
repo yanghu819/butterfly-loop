@@ -1,0 +1,9 @@
+# Official 5-Math evaluation protocol (32,768 max_new_tokens, Qwen3 thinking-mode sampling).
+sampling: {temperature: 0.6, top_p: 0.95, top_k: 20}
+max_new_tokens: 32768
+benchmarks:
+  aime25: {task: loopres_aime25, samples: 16}
+  aime26: {task: loopres_aime26, samples: 16}
+  amc23: {task: loopres_amc23, samples: 16}
+  olympiadbench: {task: loopres_olympiadbench, samples: 1}
+  math500: {task: loopres_math500, samples: 1}
