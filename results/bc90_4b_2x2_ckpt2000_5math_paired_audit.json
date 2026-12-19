@@ -135,7 +135,7 @@
       "gate_status": "PASS (kv_layers=36, kv_mode=share_last, cos_min=0.999030, top20_cos_min=0.999838, top1=128/128, greedy_match=96.88%, greedy_prefix=[31, 31, 31, 31], cuda_graph_max_bs=16)"
     },
     "official_4b_sl_ckpt2000": {
-      "checkpoint": "/dev/shm/tmp_eval_weights/official_sl_4b_ckpt2000",
+      "checkpoint": "official_sl_4b_ckpt2000",
       "cache_type": "naive",
       "cuda_graph_max_bs": 16,
       "kv_mode": "share_last",
@@ -552,7 +552,7 @@
     },
     "official_4b_sl_ckpt2000": {
       "eval_dir": "evals/official_selflive_4b_L3_ckpt2000_5math_naive",
-      "checkpoint": "/dev/shm/tmp_eval_weights/official_sl_4b_ckpt2000",
+      "checkpoint": "official_sl_4b_ckpt2000",
       "tag": "official_selflive_4b_L3_ckpt2000_sharelast",
       "cache_type": "naive",
       "max_new_tokens": 32768,
@@ -937,7 +937,7 @@
     },
     "official_4b_sl_ckpt2000": {
       "summary": {
-        "checkpoint": "/dev/shm/tmp_eval_weights/official_sl_4b_ckpt2000",
+        "checkpoint": "official_sl_4b_ckpt2000",
         "tag": "official_selflive_4b_L3_ckpt2000_sharelast",
         "cache_type": "naive",
         "max_new_tokens": 32768,
